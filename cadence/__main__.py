@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import Callable
 
-from PySide6.QtCore import QObject, QTimer, Signal, Qt
+from PySide6.QtCore import QCoreApplication, QObject, QTimer, Signal, Qt
 from PySide6.QtGui import QFont, QFontDatabase
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QDialog, QVBoxLayout, QLabel, QPushButton
 
 from cadence.config import (
@@ -38,6 +40,118 @@ class UiBridge(QObject):
     open_window = Signal()
     engine_ready = Signal()
     toast = Signal(str)
+
+
+class SingleInstanceGuard:
+    """Keep exactly one Cadence process alive.
+
+    A Win32 named mutex handles the process-level race; QLocalServer/QLocalSocket
+    carries the "SHOW" request from a secondary launch back to the primary
+    instance so a tray-hidden window is restored instead of duplicated.
+    """
+
+    SERVER_NAME = "cadence_single_instance_v1"
+    MUTEX_NAME = "Local\\CadenceSingleInstanceMutex"
+    SHOW_MESSAGE = "SHOW"
+
+    def __init__(
+        self,
+        on_show: Callable[[], None] | None = None,
+        *,
+        server_name: str | None = None,
+        use_mutex: bool = True,
+    ) -> None:
+        self.on_show = on_show
+        self.server_name = server_name or self.SERVER_NAME
+        self.use_mutex = use_mutex
+        self._server: QLocalServer | None = None
+        self._mutex_handle = None
+
+    def _acquire_mutex(self) -> bool:
+        """True only for the first process holding the Win32 mutex."""
+        if not self.use_mutex or sys.platform != "win32":
+            return True
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+            kernel32.CreateMutexW.restype = ctypes.c_void_p
+            handle = kernel32.CreateMutexW(None, False, self.MUTEX_NAME)
+            if not handle:
+                return False
+            self._mutex_handle = handle  # keep it alive for the process lifetime
+            ERROR_ALREADY_EXISTS = 183
+            return kernel32.GetLastError() != ERROR_ALREADY_EXISTS
+        except Exception:
+            # Never block startup because of a mutex/platform quirk.
+            return True
+
+    def try_acquire(self) -> bool:
+        """Claim primary status; returns False for a secondary launch."""
+        if not self._acquire_mutex():
+            return False
+
+        # Probe first so a live server is never removed by a second instance.
+        probe = QLocalSocket()
+        probe.connectToServer(self.server_name)
+        if probe.waitForConnected(250):
+            probe.disconnectFromServer()
+            return False
+
+        # Dead socket/pipe left by a crash — clear it, then listen.
+        QLocalServer.removeServer(self.server_name)
+        server = QLocalServer()
+        if not server.listen(self.server_name):
+            return False
+        server.newConnection.connect(self._on_new_connection)
+        self._server = server
+        get_cadence_logger("cadence.main").info(
+            "single-instance server listening: %s", self.server_name
+        )
+        return True
+
+    def notify_primary(self) -> bool:
+        """Ask the running instance to show its window; used by secondary launches."""
+        socket = QLocalSocket()
+        socket.connectToServer(self.server_name)
+        if not socket.waitForConnected(1000):
+            return False
+        socket.write(self.SHOW_MESSAGE.encode("utf-8"))
+        socket.flush()
+        # A secondary process has no running event loop yet — pump once so the
+        # queued bytes are actually handed to the named pipe.
+        QCoreApplication.processEvents()
+        socket.waitForBytesWritten(1000)
+        QCoreApplication.processEvents()
+        socket.disconnectFromServer()
+        return True
+
+    def _on_new_connection(self) -> None:
+        server = self._server
+        if server is None:
+            return
+        while server.hasPendingConnections():
+            connection = server.nextPendingConnection()
+            if connection is None:
+                continue
+            connection.readyRead.connect(lambda c=connection: self._read_request(c))
+            connection.disconnected.connect(connection.deleteLater)
+            # A fast sender may have written before readyRead was attached.
+            self._read_request(connection)
+
+    def _read_request(self, connection: QLocalSocket) -> None:
+        data = connection.readAll()
+        if data.isEmpty():
+            # Data may still be in flight — let readyRead deliver it.
+            return
+        try:
+            message = bytes(data).decode("utf-8", "ignore").strip()
+        except Exception:
+            message = ""
+        if message == self.SHOW_MESSAGE and self.on_show is not None:
+            self.on_show()
+        connection.disconnectFromServer()
 
 
 def _is_valid_font_binary(path: Path) -> bool:
@@ -124,6 +238,18 @@ def main() -> int:
     app.setFont(QFont(satoshi_family, 10))
     get_cadence_logger("cadence.main").info("UI font family: %s", satoshi_family)
 
+    # --- Single-instance guard ---------------------------------------------
+    # Runs before any window, tray icon, database access or model warmup. A
+    # secondary launch only asks the primary instance to show its window.
+    guard = SingleInstanceGuard()
+    if not guard.try_acquire():
+        if not guard.notify_primary():
+            get_cadence_logger("cadence.main").warning(
+                "could not reach the running Cadence instance"
+            )
+        return 0
+    app._single_instance_guard = guard  # keep server + mutex alive
+
     db = Database()
     settings = db.get_all_settings()
 
@@ -151,9 +277,13 @@ def main() -> int:
     )
 
     def bring_to_front() -> None:
+        """Restore the main window from the tray/taskbar and focus it."""
+        window.showNormal()
         window.show()
         window.raise_()
         window.activateWindow()
+
+    guard.on_show = bring_to_front
 
     # --- Thread marshalling -------------------------------------------------
     # Every engine callback originates on a hotkey / audio / worker thread.
