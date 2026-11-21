@@ -1,0 +1,971 @@
+"""Architectural QSS stylesheet for Cadence — Warm Cream (default light) & Warm Espresso (optional dark) themes."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+from cadence.config import THEME, ThemeMode, ui_font_family
+
+
+def build_stylesheet(theme_mode: ThemeMode = ThemeMode.WARM_CREAM) -> str:
+    """Build QSS for the specified theme mode."""
+    if theme_mode == ThemeMode.WARM_ESPRESSO:
+        base = THEME.espresso
+    else:
+        base = THEME.warm_cream
+
+    # Single global face for every heading, label, button, numeral and transcript.
+    # JetBrains Mono stays reserved for timestamps/keycaps via font_mono.
+    family = ui_font_family()
+    font_stack = f'"{family}", "Plus Jakarta Sans", "Inter", "Segoe UI", sans-serif'
+    t = replace(base, font_ui=font_stack, font_display=font_stack, font_body=font_stack)
+
+    # Clearly visible scrollbar thumb in both themes.
+    if theme_mode == ThemeMode.WARM_ESPRESSO:
+        scroll_handle, scroll_hover = "#4A4A54", "#6A6A76"
+    else:
+        scroll_handle, scroll_hover = "#C5BFB2", "#9A9386"
+
+    return f"""
+    * {{
+        font-family: {t.font_ui};
+        color: {t.text_primary};
+        outline: none;
+    }}
+
+    QMainWindow, QWidget#RootCanvas {{
+        background-color: {t.canvas};
+    }}
+
+    QWidget#SidebarRail {{
+        background-color: {t.rail};
+        border-right: 1px solid {t.border};
+    }}
+
+    QLabel#BrandTitle {{
+        font-family: {t.font_display};
+        font-size: 22px;
+        font-weight: 700;
+        letter-spacing: 0px;
+        color: {t.text_primary};
+    }}
+
+    QLabel#BrandSubtitle {{
+        font-size: 11px;
+        color: {t.text_muted};
+        letter-spacing: 0px;
+    }}
+
+    QLabel#LocalBadge {{
+        font-family: {t.font_display};
+        font-size: 10px;
+        font-weight: 600;
+        letter-spacing: 0.8px;
+        color: {t.warning};
+        background-color: {t.warning_subtle};
+        border-radius: 4px;
+        padding: 2px 6px;
+    }}
+
+    QFrame#GpuPill {{
+        background-color: {t.surface};
+        border: 1px solid {t.border};
+        border-radius: 12px;
+    }}
+
+    QLabel#GpuLabel {{
+        font-family: {t.font_display};
+        font-size: 11px;
+        font-weight: 600;
+        color: {t.text_secondary};
+        background: transparent;
+    }}
+
+    QFrame#GpuDot {{
+        background-color: {t.text_muted};
+        border-radius: 4px;
+    }}
+
+    QFrame#GpuDot[gpu="true"] {{
+        background-color: {t.success};
+    }}
+
+    QLabel#NavLabel {{
+        font-family: {t.font_display};
+        font-size: 13px;
+        font-weight: 500;
+        letter-spacing: 0px;
+        color: {t.text_secondary};
+        background: transparent;
+    }}
+
+    QPushButton#NavButton:hover QLabel#NavLabel {{
+        color: {t.text_primary};
+        font-weight: 500;
+    }}
+
+    QPushButton#NavButton[active="true"] QLabel#NavLabel {{
+        color: {t.text_primary};
+        font-weight: 600;
+    }}
+
+    QLabel#PageTitle {{
+        font-family: {t.font_display};
+        font-size: 28px;
+        font-weight: 700;
+        letter-spacing: 0px;
+        color: {t.text_primary};
+    }}
+
+    QLabel#PageSubtitle {{
+        font-size: 13px;
+        color: {t.text_secondary};
+    }}
+
+    QLabel#SectionLabel {{
+        font-family: {t.font_display};
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0px;
+        color: {t.text_muted};
+    }}
+
+    QLabel#StatNumber {{
+        font-family: {t.font_display};
+        font-size: 38px;
+        font-weight: 700;
+        letter-spacing: 0px;
+        color: {t.text_primary};
+    }}
+
+    QLabel#StatLabel {{
+        font-size: 12px;
+        color: {t.text_secondary};
+    }}
+
+    QLabel#GreetingLabel {{
+        font-family: {t.font_display};
+        font-size: 30px;
+        font-weight: 700;
+        letter-spacing: 0px;
+        color: {t.text_primary};
+    }}
+
+    QLabel#EngineStatusLabel {{
+        font-size: 13px;
+        color: {t.success};
+        font-weight: 500;
+    }}
+
+    QPushButton#NavButton {{
+        background-color: transparent;
+        border: 1px solid transparent;
+        border-radius: 10px;
+        padding: 10px 12px;
+        text-align: left;
+        font-size: 13px;
+        font-weight: 500;
+        color: {t.text_secondary};
+    }}
+
+    QPushButton#NavButton:hover {{
+        background-color: {t.surface_hover};
+        color: {t.text_primary};
+    }}
+
+    QPushButton#NavButton:pressed {{
+        background-color: {t.surface_active};
+    }}
+
+    QPushButton#NavButton[active="true"] {{
+        background-color: {t.surface_active};
+        border: 1px solid {t.border};
+        color: {t.text_primary};
+        font-weight: 600;
+    }}
+
+    QFrame#Card {{
+        background-color: {t.surface};
+        border: 1px solid {t.border};
+        border-radius: 16px;
+    }}
+
+    QFrame#Card:hover {{
+        border: 1px solid {t.border_strong};
+    }}
+
+    QFrame#RowCard, QFrame#DictionaryRow {{
+        background-color: transparent;
+        border: none;
+        border-radius: 10px;
+    }}
+
+    QFrame#RowCard:hover, QFrame#DictionaryRow:hover {{
+        background-color: {t.surface_hover};
+    }}
+
+    QFrame#FeedCard {{
+        background-color: {t.surface};
+        border: 1px solid {t.border};
+        border-radius: 16px;
+    }}
+
+    QFrame#FeedRow {{
+        background-color: transparent;
+        border: none;
+        border-radius: 10px;
+    }}
+
+    QFrame#FeedRow:hover {{
+        background-color: {t.surface_hover};
+    }}
+
+    QFrame#StatCard {{
+        background-color: {t.surface};
+        border: 1px solid {t.border};
+        border-radius: 16px;
+    }}
+
+    QFrame#EngineCard {{
+        background-color: {t.surface};
+        border: 1px solid {t.border};
+        border-radius: 16px;
+    }}
+
+    QLineEdit#HomeSearch, QLineEdit#DictionarySearch, QLineEdit#DictionaryAddInput {{
+        background-color: {t.surface};
+        border: 1px solid {t.border};
+        border-radius: 10px;
+        padding: 8px 12px;
+        font-family: {t.font_ui};
+        font-size: 12.5px;
+        color: {t.text_primary};
+    }}
+
+    QLineEdit#HomeSearch:focus, QLineEdit#DictionarySearch:focus, QLineEdit#DictionaryAddInput:focus {{
+        border: 1px solid {t.accent};
+    }}
+
+    QLineEdit, QComboBox, QSpinBox {{
+        background-color: {t.surface};
+        border: 1px solid {t.border};
+        border-radius: 10px;
+        padding: 10px 14px;
+        font-size: 13px;
+        color: {t.text_primary};
+        selection-background-color: {t.accent};
+        selection-color: {t.accent_text};
+    }}
+
+    QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{
+        border: 1px solid {t.accent};
+    }}
+
+    QComboBox::drop-down {{
+        border: none;
+        width: 28px;
+    }}
+
+    QComboBox QAbstractItemView {{
+        background-color: {t.surface};
+        border: 1px solid {t.border_strong};
+        selection-background-color: {t.surface_active};
+        selection-color: {t.text_primary};
+        padding: 4px;
+    }}
+
+    QPushButton#PrimaryButton {{
+        background-color: {t.accent};
+        color: {t.accent_text};
+        border: none;
+        border-radius: 10px;
+        padding: 10px 20px;
+        font-size: 13px;
+        font-weight: 600;
+    }}
+
+    QPushButton#PrimaryButton:hover {{
+        background-color: {t.accent_hover};
+    }}
+
+    QPushButton#PrimaryButton:pressed {{
+        background-color: {t.accent};
+        padding-top: 11px;
+        padding-bottom: 9px;
+    }}
+
+    QPushButton#SecondaryButton {{
+        background-color: {t.surface};
+        color: {t.text_primary};
+        border: 1px solid {t.border};
+        border-radius: 10px;
+        padding: 8px 16px;
+        font-size: 12.5px;
+        font-weight: 500;
+    }}
+
+    QPushButton#SecondaryButton:hover {{
+        background-color: {t.surface_hover};
+        border: 1px solid {t.border_strong};
+    }}
+
+    QPushButton#SecondaryButton:pressed {{
+        background-color: {t.surface_active};
+    }}
+
+    QPushButton#GhostIconButton {{
+        background-color: transparent;
+        color: {t.text_secondary};
+        border: 1px solid transparent;
+        border-radius: 8px;
+        padding: 6px 10px;
+        font-size: 14px;
+        font-weight: 600;
+    }}
+
+    QPushButton#GhostIconButton:hover {{
+        background-color: {t.surface_active};
+        border: 1px solid {t.border};
+        color: {t.text_primary};
+    }}
+
+    QPushButton#KeycapButton {{
+        background-color: {t.canvas};
+        color: {t.text_primary};
+        border: 1px solid {t.border_strong};
+        border-radius: 8px;
+        padding: 8px 16px;
+        font-family: {t.font_mono};
+        font-size: 12px;
+        font-weight: 600;
+        min-width: 112px;
+    }}
+
+    QPushButton#KeycapButton:hover, QLabel#KeycapButton:hover {{
+        border: 1px solid {t.accent};
+    }}
+
+    QPushButton#KeycapButton:pressed {{
+        background-color: {t.surface_active};
+    }}
+
+    QPushButton#KeycapButton[recording="true"] {{
+        background-color: {t.accent_subtle};
+        border: 1px solid {t.accent};
+        color: {t.accent};
+    }}
+
+    QPushButton#SettingsNavButton {{
+        background-color: transparent;
+        border: none;
+        border-radius: 10px;
+        padding: 12px 16px;
+        text-align: left;
+        font-size: 13px;
+        font-weight: 500;
+        color: {t.text_secondary};
+    }}
+
+    QPushButton#SettingsNavButton:hover {{
+        background-color: {t.surface_hover};
+        color: {t.text_primary};
+    }}
+
+    QPushButton#SettingsNavButton[active="true"] {{
+        background-color: {t.surface_active};
+        color: {t.text_primary};
+        font-weight: 600;
+    }}
+
+    QPushButton#FilterTab {{
+        background-color: transparent;
+        border: none;
+        border-bottom: 2px solid transparent;
+        padding: 10px 18px;
+        font-size: 12.5px;
+        font-weight: 500;
+        color: {t.text_secondary};
+    }}
+
+    QPushButton#FilterTab:hover {{
+        color: {t.text_primary};
+        background-color: {t.surface_hover};
+        border-radius: 8px;
+    }}
+
+    QPushButton#FilterTab[active="true"] {{
+        border-bottom: 2px solid {t.accent};
+        color: {t.accent};
+        font-weight: 600;
+    }}
+
+    QCheckBox {{
+        spacing: 8px;
+        font-size: 13px;
+        color: {t.text_primary};
+    }}
+
+    QCheckBox::indicator {{
+        width: 18px;
+        height: 18px;
+        border-radius: 5px;
+        border: 1px solid {t.border_strong};
+        background-color: {t.canvas};
+    }}
+
+    QCheckBox::indicator:checked {{
+        background-color: {t.accent};
+        border: 1px solid {t.accent};
+    }}
+
+    QMenu {{
+        background-color: {t.surface};
+        border: 1px solid {t.border_strong};
+        border-radius: 10px;
+        padding: 6px;
+    }}
+
+    QMenu::item {{
+        padding: 8px 18px;
+        border-radius: 6px;
+        font-size: 12.5px;
+        color: {t.text_primary};
+    }}
+
+    QMenu::item:selected {{
+        background-color: {t.surface_active};
+        color: {t.accent};
+    }}
+
+    QScrollArea {{
+        border: none;
+        background-color: transparent;
+    }}
+
+    QScrollArea > QWidget > QWidget {{
+        background-color: transparent;
+    }}
+
+    QWidget#HomeScrollArea, QWidget#HomeScrollViewport {{
+        background-color: transparent;
+    }}
+
+    QWidget#ContentSheet {{
+        background-color: {t.sheet};
+        border-radius: 18px;
+        border: 1px solid {t.border};
+    }}
+
+    QWidget#SettingsDialog {{
+        background-color: {t.surface};
+    }}
+
+    QWidget#SettingsSidebar {{
+        background-color: {t.canvas};
+        border-right: 1px solid {t.border};
+    }}
+
+    QWidget#SettingsContent {{
+        background-color: {t.surface};
+    }}
+
+    QScrollBar:vertical {{
+        padding: 2px;
+        background: transparent;
+        width: 10px;
+        margin: 2px;
+    }}
+
+    QScrollBar::handle:vertical {{
+        background: {scroll_handle};
+        border-radius: 4px;
+        min-height: 36px;
+    }}
+
+    QScrollBar::handle:vertical:hover {{
+        background: {scroll_hover};
+    }}
+
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+        height: 0px;
+    }}
+
+    /* Settings modal specific */
+    QWidget#SettingsModal {{
+        background-color: {t.surface};
+        border: 1px solid {t.border_strong};
+        border-radius: 18px;
+    }}
+
+    /* Tab filter buttons for Dictionary */
+    /* Already covered by QPushButton#FilterTab above */
+
+    /* Toast/Notification */
+    QFrame#Toast, QLabel#Toast {{
+        background-color: {t.surface};
+        border: 1px solid {t.border_strong};
+        border-radius: 12px;
+        color: {t.text_primary};
+        font-family: {t.font_ui};
+        font-size: 12px;
+        font-weight: 600;
+        padding: 6px 16px;
+    }}
+
+    /* Progress bar for static pill mode */
+    QProgressBar#PillProgress {{
+        background-color: {t.canvas};
+        border: 1px solid {t.border};
+        border-radius: 8px;
+        text-align: center;
+        font-size: 11px;
+        color: {t.text_secondary};
+    }}
+
+    QProgressBar#PillProgress::chunk {{
+        background-color: {t.accent};
+        border-radius: 7px;
+    }}
+
+    /* Model Card specific */
+    QFrame#ModelCard {{
+        background-color: {t.surface};
+        border: 1px solid {t.border};
+        border-radius: 16px;
+    }}
+
+    QFrame#ModelCard:hover {{
+        border: 1px solid {t.accent};
+    }}
+
+    QFrame#ModelCard[selected="true"] {{
+        border: 2px solid {t.accent};
+        background-color: {t.accent_subtle};
+    }}
+
+    QLabel#ModelName {{
+        font-size: 14px;
+        font-weight: 600;
+        color: {t.text_primary};
+    }}
+
+    QLabel#ModelMeta {{
+        font-size: 11.5px;
+        color: {t.text_secondary};
+    }}
+
+    QLabel#ModelBadge {{
+        font-size: 10px;
+        font-weight: 700;
+        padding: 2px 8px;
+        border-radius: 10px;
+    }}
+
+    QLabel#ModelBadge[grade="A"] {{ background-color: {t.success_subtle}; color: {t.success}; }}
+    QLabel#ModelBadge[grade="B+"] {{ background-color: {t.warning_subtle}; color: {t.warning}; }}
+    QLabel#ModelBadge[grade="B"] {{ background-color: {t.accent_subtle}; color: {t.accent}; }}
+
+    /* Home feed row */
+    QLabel#FeedMeta {{
+        font-size: 11.5px;
+        color: {t.text_muted};
+        font-family: {t.font_mono};
+    }}
+
+    QLabel#FeedAppTag {{
+        font-size: 10.5px;
+        color: {t.text_muted};
+        background-color: {t.canvas};
+        border: 1px solid {t.border};
+        border-radius: 4px;
+        padding: 1px 6px;
+    }}
+
+    QLabel#FeedBody {{
+        font-size: 13.5px;
+        line-height: 1.5;
+        letter-spacing: 0px;
+        color: {t.text_primary};
+        font-family: {t.font_body};
+    }}
+
+    QLabel#FeedBodyRaw {{
+        font-size: 12.5px;
+        color: {t.text_secondary};
+        font-style: italic;
+        font-family: {t.font_body};
+    }}
+
+    QLabel#FeedNote {{
+        font-size: 11.5px;
+        color: {t.warning};
+        font-family: {t.font_ui};
+    }}
+
+    QPushButton#FeedActionBtn {{
+        background-color: transparent;
+        border: 1px solid transparent;
+        border-radius: 14px;
+        color: {t.text_secondary};
+        padding: 0;
+    }}
+
+    QPushButton#FeedActionBtn:hover {{
+        background-color: {t.surface_active};
+        border: 1px solid {t.border};
+        color: {t.text_primary};
+    }}
+
+    /* Stat card */
+    QLabel#StatTitle {{
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0px;
+        color: {t.text_muted};
+    }}
+
+    /* Dictionary row */
+    QLabel#DictWord {{
+        font-size: 13.5px;
+        font-weight: 500;
+        color: {t.text_primary};
+    }}
+
+    QLabel#DictTag[category="auto"] {{
+        font-size: 11px;
+        color: {t.accent};
+        background-color: {t.accent_subtle};
+        border-radius: 5px;
+        padding: 2px 8px;
+    }}
+
+    QLabel#DictTag[category="custom"] {{
+        font-size: 11px;
+        color: {t.text_secondary};
+        background-color: {t.canvas};
+        border-radius: 5px;
+        padding: 2px 8px;
+    }}
+
+    QLabel#DictSparkle {{
+        font-size: 14px;
+        color: {t.accent};
+    }}
+
+    QPushButton#DictActionBtn {{
+        background-color: transparent;
+        border: 1px solid transparent;
+        border-radius: 14px;
+        color: {t.text_secondary};
+        padding: 0;
+    }}
+
+    QPushButton#DictActionBtn:hover {{
+        background-color: {t.surface_active};
+        border: 1px solid {t.border};
+        color: {t.text_primary};
+    }}
+
+    QPushButton#DictActionBtn[kind="delete"]:hover {{
+        background-color: {t.recording_subtle};
+        border: 1px solid {t.recording};
+        color: {t.recording};
+    }}
+
+    /* Dialogs — explicit high contrast in BOTH themes (no dark-on-dark text) */
+    QMessageBox {{
+        background-color: {t.sheet};
+        color: {t.text_primary};
+    }}
+
+    QMessageBox QLabel {{
+        background-color: transparent;
+        color: {t.text_primary};
+        font-family: {t.font_ui};
+        font-size: 13px;
+        font-weight: 500;
+    }}
+
+    QMessageBox QPushButton {{
+        background-color: {t.surface};
+        color: {t.text_primary};
+        border: 1px solid {t.border_strong};
+        border-radius: 8px;
+        padding: 8px 18px;
+        min-width: 84px;
+        font-family: {t.font_ui};
+        font-size: 12.5px;
+        font-weight: 600;
+    }}
+
+    QMessageBox QPushButton:hover {{
+        background-color: {t.surface_hover};
+        border: 1px solid {t.accent};
+        color: {t.text_primary};
+    }}
+
+    QMessageBox QPushButton:pressed {{
+        background-color: {t.surface_active};
+    }}
+
+    QPushButton#ThemeBtn {{
+        background-color: {t.surface};
+        color: {t.text_secondary};
+        border: 1px solid {t.border};
+        border-radius: 10px;
+        padding: 9px 16px;
+        font-family: {t.font_ui};
+        font-size: 12.5px;
+        font-weight: 500;
+    }}
+
+    QPushButton#ThemeBtn:hover {{
+        background-color: {t.surface_hover};
+        color: {t.text_primary};
+    }}
+
+    QPushButton#ThemeBtn[active="true"] {{
+        background-color: {t.accent_subtle};
+        color: {t.text_primary};
+        border: 1px solid {t.accent};
+        font-weight: 700;
+    }}
+
+    QLabel#DialogTitle {{
+        font-size: 18px;
+        font-weight: 600;
+        color: {t.text_primary};
+    }}
+
+    QLabel#DialogSubtitle {{
+        font-size: 12.5px;
+        color: {t.text_secondary};
+    }}
+
+    QLabel#DialogPreviewLabel {{
+        font-size: 12px;
+        font-weight: 500;
+        color: {t.text_secondary};
+    }}
+
+    QLabel#PreviewWord {{
+        font-size: 12.5px;
+        color: {t.text_primary};
+        padding: 2px 8px;
+    }}
+
+    QLabel#PreviewMore {{
+        font-size: 12px;
+        color: {t.text_muted};
+        padding: 4px 8px;
+    }}
+
+    /* Progress bar in model cards */
+    QProgressBar#ModelProgress {{
+        background-color: {t.canvas};
+        border: 1px solid {t.border};
+        border-radius: 6px;
+        text-align: center;
+        font-size: 11px;
+        color: {t.text_secondary};
+        height: 8px;
+    }}
+
+    QProgressBar#ModelProgress::chunk {{
+        background-color: {t.accent};
+        border-radius: 5px;
+    }}
+
+    /* Model card actions & download progress */
+    QPushButton#ModelDownloadBtn {{
+        background-color: {t.accent};
+        color: {t.accent_text};
+        border: none;
+        border-radius: 10px;
+        font-size: 12px;
+        font-weight: 600;
+        padding: 6px 14px;
+    }}
+
+    QPushButton#ModelDownloadBtn:hover {{
+        background-color: {t.accent_hover};
+    }}
+
+    QPushButton#ModelDownloadBtn:pressed {{
+        background-color: {t.accent};
+    }}
+
+    QPushButton#ModelDownloadBtn:disabled {{
+        background-color: {t.border};
+        color: {t.text_muted};
+    }}
+
+    QPushButton#ModelActionBtn {{
+        background-color: {t.surface};
+        color: {t.text_primary};
+        border: 1px solid {t.border};
+        border-radius: 10px;
+        font-size: 12px;
+        font-weight: 600;
+        padding: 6px 14px;
+    }}
+
+    QPushButton#ModelActionBtn:hover {{
+        background-color: {t.surface_hover};
+    }}
+
+    QPushButton#ModelDeleteBtn {{
+        background-color: transparent;
+        color: {t.text_secondary};
+        border: 1px solid {t.border};
+        border-radius: 10px;
+        font-size: 12px;
+        font-weight: 600;
+        padding: 6px 14px;
+    }}
+
+    QPushButton#ModelDeleteBtn:hover {{
+        background-color: {t.recording_subtle};
+        border: 1px solid {t.recording};
+        color: {t.recording};
+    }}
+
+    QPushButton#ModelDeleteBtn:pressed {{
+        background-color: {t.recording_subtle};
+    }}
+
+    QPushButton#ModelCancelBtn {{
+        background-color: transparent;
+        color: {t.text_secondary};
+        border: 1px solid {t.border_strong};
+        border-radius: 9px;
+        font-size: 11.5px;
+        font-weight: 600;
+        padding: 4px 10px;
+    }}
+
+    QPushButton#ModelCancelBtn:hover {{
+        background-color: {t.recording_subtle};
+        border: 1px solid {t.recording};
+        color: {t.recording};
+    }}
+
+    QLabel#ModelStatus {{
+        font-size: 11.5px;
+        color: {t.text_secondary};
+    }}
+
+    QLabel#ModelStatus[status="ready"] {{
+        color: {t.success};
+    }}
+
+    QLabel#ModelStatus[status="error"] {{
+        color: {t.recording};
+    }}
+
+    /* Onboarding Wizard */
+    QWidget#OnboardingWizard {{
+        background-color: {t.surface};
+        border: 1px solid {t.border_strong};
+        border-radius: 18px;
+    }}
+
+    QLabel#OnboardingTitle {{
+        font-family: {t.font_display};
+        font-size: 24px;
+        font-weight: 600;
+        color: {t.text_primary};
+    }}
+
+    QLabel#OnboardingSubtitle {{
+        font-size: 13px;
+        color: {t.text_secondary};
+    }}
+
+    QLabel#OnboardingStepLabel {{
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0px;
+        color: {t.text_muted};
+    }}
+
+    QPushButton#OnboardingNext {{
+        background-color: {t.accent};
+        color: {t.accent_text};
+        border: none;
+        border-radius: 10px;
+        padding: 12px 24px;
+        font-size: 13px;
+        font-weight: 600;
+    }}
+
+    QPushButton#OnboardingNext:hover {{
+        background-color: {t.accent_hover};
+    }}
+
+    QPushButton#OnboardingNext:disabled {{
+        background-color: {t.border};
+        color: {t.text_muted};
+    }}
+
+    QPushButton#OnboardingBack {{
+        background-color: transparent;
+        color: {t.text_secondary};
+        border: 1px solid {t.border};
+        border-radius: 10px;
+        padding: 10px 20px;
+        font-size: 13px;
+        font-weight: 500;
+    }}
+
+    QPushButton#OnboardingBack:hover {{
+        background-color: {t.surface_hover};
+        border: 1px solid {t.border_strong};
+        color: {t.text_primary};
+    }}
+
+    QLineEdit#OnboardingInput {{
+        background-color: {t.surface};
+        border: 1px solid {t.border};
+        border-radius: 10px;
+        padding: 12px 16px;
+        font-size: 14px;
+        color: {t.text_primary};
+    }}
+
+    QLineEdit#OnboardingInput:focus {{
+        border: 1px solid {t.accent};
+    }}
+
+    QLabel#OnboardingLink {{
+        color: {t.accent};
+        text-decoration: underline;
+    }}
+
+    QLabel#OnboardingLink:hover {{
+        color: {t.accent_hover};
+    }}
+
+    QFrame#WelcomeBanner {{
+        background-color: {t.accent_subtle};
+        border: 1px solid {t.accent};
+        border-radius: 12px;
+    }}
+
+    QLabel#WelcomeBannerText {{
+        font-size: 13px;
+        color: {t.text_primary};
+    }}
+
+    QPushButton#WelcomeBannerDismiss {{
+        background-color: transparent;
+        color: {t.text_secondary};
+        border: none;
+        font-size: 14px;
+        font-weight: 600;
+    }}
+
+    QPushButton#WelcomeBannerDismiss:hover {{
+        color: {t.text_primary};
+    }}
+    """

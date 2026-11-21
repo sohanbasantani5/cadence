@@ -1,0 +1,13 @@
+PySide6>=6.7.0
+sounddevice>=0.4.7
+numpy>=1.26.0
+httpx>=0.27.0
+pyperclip>=1.9.0
+uiautomation>=2.0.20; sys_platform == "win32"
+onnx-asr[gpu,hub]>=0.6.0
+onnxruntime-gpu==1.20.2
+nvidia-cublas-cu12
+nvidia-cudnn-cu12
+nvidia-cuda-runtime-cu12
+nvidia-cufft-cu12
+msvc-runtime
