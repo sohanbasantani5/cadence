@@ -1,12 +1,16 @@
-"""Windows UI Automation (UIA) focus check and universal terminal-aware text injection."""
+"""Cross-platform focus check and terminal-aware text injection (Windows UIA, macOS Accessibility, Linux X11/Mint)."""
 
 from __future__ import annotations
 
 import ctypes
 import os
+import shutil
+import subprocess
+import sys
 import time
-from cadence.config import get_cadence_logger
 from dataclasses import dataclass
+
+from cadence.config import get_cadence_logger
 
 try:
     import pyperclip
@@ -15,6 +19,7 @@ except ImportError:  # pragma: no cover
 
 TERMINAL_EXECUTABLES: frozenset[str] = frozenset(
     {
+        # Windows
         "windowsterminal.exe",
         "cmd.exe",
         "powershell.exe",
@@ -28,6 +33,25 @@ TERMINAL_EXECUTABLES: frozenset[str] = frozenset(
         "wt.exe",
         "code.exe",
         "cursor.exe",
+        # macOS
+        "terminal",
+        "iterm2",
+        "warp",
+        "alacritty",
+        "wezterm",
+        "wezterm-gui",
+        "kitty",
+        # Linux / Linux Mint
+        "gnome-terminal",
+        "gnome-terminal-server",
+        "mate-terminal",
+        "xfce4-terminal",
+        "konsole",
+        "tilix",
+        "terminator",
+        "xterm",
+        "code",
+        "cursor",
     }
 )
 CHAT_APPS = frozenset({"chrome.exe", "msedge.exe", "brave.exe", "whatsapp.exe", "discord.exe"})
@@ -57,8 +81,12 @@ class FocusInfo:
     caret_detected: bool = False
 
 
-def classify_focus_target(app_name: str, control_type: str, has_text_pattern: bool = False, caret_detected: bool = False) -> FocusInfo:
-    """Pure decision logic: determines whether pasting is safe and whether terminal keys are needed."""
+def classify_focus_target(
+    app_name: str,
+    control_type: str,
+    has_text_pattern: bool = False,
+    caret_detected: bool = False,
+) -> FocusInfo:
     exe = app_name.lower().strip()
     is_terminal = exe in TERMINAL_EXECUTABLES
     if is_terminal:
@@ -97,13 +125,6 @@ def classify_browser_focus(
     has_keyboard_focus: bool = False,
     caret_detected: bool = False,
 ) -> FocusInfo | None:
-    """Decide browser focus safety.
-
-    An address/search bar that truly has keyboard focus (or a live Win32 caret)
-    is a legitimate text target. Only unfocused chrome elements — windows,
-    tabs, toolbars and buttons — are blocked so pasting never lands on an empty
-    page. Returns ``None`` when this helper has no opinion.
-    """
     exe = app_name.lower().strip()
     if exe not in BROWSER_EXECUTABLES:
         return None
@@ -135,10 +156,70 @@ def classify_browser_focus(
     return None
 
 
+def _inspect_macos_window() -> FocusInfo:  # pragma: no cover - macOS live
+    app_name = ""
+    try:
+        out = subprocess.run(
+            [
+                "osascript",
+                "-e",
+                'tell application "System Events" to get name of first application process whose frontmost is true',
+            ],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+        if out.returncode == 0:
+            app_name = out.stdout.strip()
+    except Exception:
+        pass
+    is_term = app_name.lower() in TERMINAL_EXECUTABLES
+    return FocusInfo(
+        can_paste=bool(app_name and app_name.lower() != "cadence"),
+        is_terminal=is_term,
+        app_name=app_name or "macOS",
+        control_type="Terminal" if is_term else "macOSApp",
+        reason="Active macOS window",
+    )
+
+
+def _inspect_linux_window() -> FocusInfo:  # pragma: no cover - Linux live
+    app_name = ""
+    if shutil.which("xdotool"):
+        try:
+            pid_out = subprocess.run(
+                ["xdotool", "getactivewindow", "getwindowpid"],
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+            )
+            pid = pid_out.stdout.strip()
+            if pid.isdigit():
+                comm_path = f"/proc/{pid}/comm"
+                if os.path.exists(comm_path):
+                    with open(comm_path, encoding="utf-8", errors="ignore") as fh:
+                        app_name = fh.read().strip()
+        except Exception:
+            pass
+    is_term = app_name.lower() in TERMINAL_EXECUTABLES
+    can_paste = bool(app_name and app_name.lower() not in {"cadence", "python3", "python"})
+    return FocusInfo(
+        can_paste=can_paste,
+        is_terminal=is_term,
+        app_name=app_name or "Linux",
+        control_type="Terminal" if is_term else "LinuxApp",
+        reason="Active Linux window" if can_paste else "No external window focused",
+    )
+
+
 def inspect_focused_window() -> FocusInfo:
-    """Inspect the currently focused Windows UI element via UI Automation."""
+    """Inspect the currently focused window across Windows, macOS, and Linux."""
+    if sys.platform == "darwin":
+        return _inspect_macos_window()
+    if sys.platform.startswith("linux"):
+        return _inspect_linux_window()
     if os.name != "nt":
-        return FocusInfo(can_paste=False, is_terminal=False, app_name="Non-Windows", control_type="", reason="Preview mode")
+        return FocusInfo(can_paste=False, is_terminal=False, app_name="Unknown", control_type="", reason="Unsupported OS")
 
     app_name = _get_foreground_process_name()
     caret_detected = _has_active_caret()
@@ -157,8 +238,6 @@ def inspect_focused_window() -> FocusInfo:
             name_lower = str(ctrl.Name or "").lower()
             has_keyboard_focus = bool(getattr(ctrl, "HasKeyboardFocus", False))
 
-            # Browser decision first: a focused address/search bar is a real
-            # text target; unfocused chrome elements stay blocked.
             browser_decision = classify_browser_focus(
                 app_name,
                 ctype,
@@ -169,8 +248,6 @@ def inspect_focused_window() -> FocusInfo:
             if browser_decision is not None:
                 return browser_decision
 
-            # Electron/Chromium apps sometimes report Pane/Document — inspect
-            # ValuePattern/TextPattern before deciding.
             has_text = _has_editable_pattern(ctrl)
             keyboard_focus = bool(
                 getattr(ctrl, "IsKeyboardFocusable", False) or has_keyboard_focus
@@ -183,7 +260,6 @@ def inspect_focused_window() -> FocusInfo:
                 has_text = True
             return classify_focus_target(app_name, ctype, has_text or caret_detected, caret_detected)
     except Exception:
-        # If UIA is unavailable, default to safe non-paste unless it's a known terminal
         return classify_focus_target(app_name, "", caret_detected, caret_detected)
 
 
@@ -250,15 +326,30 @@ def _get_foreground_process_name() -> str:  # pragma: no cover - Windows Win32
 
 def copy_to_clipboard(text: str) -> None:
     if pyperclip is not None:
-        pyperclip.copy(text)
+        try:
+            pyperclip.copy(text)
+            return
+        except Exception:
+            pass
+    if sys.platform == "darwin" and shutil.which("pbcopy"):
+        subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=False)
+    elif sys.platform.startswith("linux"):
+        if shutil.which("xclip"):
+            subprocess.run(["xclip", "-selection", "clipboard"], input=text.encode("utf-8"), check=False)
+        elif shutil.which("xsel"):
+            subprocess.run(["xsel", "--clipboard", "--input"], input=text.encode("utf-8"), check=False)
+        elif shutil.which("wl-copy"):
+            subprocess.run(["wl-copy"], input=text.encode("utf-8"), check=False)
 
 
 def paste_text_if_focused(text: str, *, restore_clipboard: bool = True, started_focus: FocusInfo | None = None) -> FocusInfo:
-    """Check focus via UIA; paste cleanly into apps/terminals, or stop if no text box is focused."""
     info = inspect_focused_window()
     if started_focus and started_focus.can_paste and not info.can_paste and started_focus.app_name.lower() == info.app_name.lower():
         info = started_focus
-    get_cadence_logger(__name__).info("paste attempt app=%s control=%s caret_detected=%s can_paste=%s", info.app_name, info.control_type, info.caret_detected, info.can_paste)
+    get_cadence_logger(__name__).info(
+        "paste attempt app=%s control=%s caret_detected=%s can_paste=%s",
+        info.app_name, info.control_type, info.caret_detected, info.can_paste,
+    )
     if not info.can_paste or not text:
         return info
 
@@ -270,11 +361,10 @@ def paste_text_if_focused(text: str, *, restore_clipboard: bool = True, started_
             previous_clip = None
 
     copy_to_clipboard(text)
-    # Verify clipboard actually contains our text
     if pyperclip is not None:
         try:
             if pyperclip.paste() != text:
-                get_cadence_logger(__name__).warning("clipboard verification failed: expected %r got %r", text, pyperclip.paste())
+                get_cadence_logger(__name__).warning("clipboard verification failed")
         except Exception:
             pass
     time.sleep(0.05)
@@ -289,7 +379,7 @@ def paste_text_if_focused(text: str, *, restore_clipboard: bool = True, started_
     return info
 
 
-# ---- Win32 SendInput structures (64-bit: sizeof(INPUT) == 40) ----
+# ---- Win32 SendInput structures (64-bit Windows: sizeof(INPUT) == 40) ----
 class _MOUSEINPUT(ctypes.Structure):
     _fields_ = [
         ("dx", ctypes.c_long),
@@ -334,22 +424,40 @@ class INPUT(ctypes.Structure):
     ]
 
 
-# Ensure struct size is exactly 40 bytes on 64-bit Windows
-assert ctypes.sizeof(INPUT) == 40, f"INPUT size is {ctypes.sizeof(INPUT)} bytes, expected 40"
+if os.name == "nt":
+    assert ctypes.sizeof(INPUT) == 40, f"INPUT size is {ctypes.sizeof(INPUT)} bytes, expected 40"
 
 
-def _send_paste_keys(*, is_terminal: bool) -> None:  # pragma: no cover - Windows Win32
-    """Send Ctrl+Shift+V for terminals or Ctrl+V for standard Windows apps."""
+def _send_paste_keys(*, is_terminal: bool) -> None:  # pragma: no cover - OS native
+    if sys.platform == "darwin":
+        try:
+            subprocess.run(
+                ["osascript", "-e", 'tell application "System Events" to keystroke "v" using command down'],
+                check=False,
+                timeout=2.0,
+            )
+        except Exception:
+            pass
+        return
+
+    if sys.platform.startswith("linux"):
+        combo = "ctrl+shift+v" if is_terminal else "ctrl+v"
+        if shutil.which("xdotool"):
+            subprocess.run(["xdotool", "key", "--clearmodifiers", combo], check=False, timeout=2.0)
+        elif shutil.which("wtype"):
+            if is_terminal:
+                subprocess.run(["wtype", "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"], check=False)
+            else:
+                subprocess.run(["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"], check=False)
+        return
+
     if os.name != "nt":
         return
 
     user32 = ctypes.windll.user32
     INPUT_KEYBOARD = 1
     KEYEVENTF_KEYUP = 0x0002
-    KEYEVENTF_UNICODE = 0x0004
-    KEYEVENTF_SCANCODE = 0x0008
 
-    # Virtual key codes
     VK_CONTROL = 0x11
     VK_LCONTROL = 0xA2
     VK_RCONTROL = 0xA3
@@ -367,12 +475,10 @@ def _send_paste_keys(*, is_terminal: bool) -> None:  # pragma: no cover - Window
         return bool(user32.GetAsyncKeyState(vk) & 0x8000)
 
     def _make_key_event(vk: int, flags: int = 0) -> INPUT:
-        """Create a keyboard INPUT with wVk and wScan populated."""
-        scan = user32.MapVirtualKeyW(vk, 0)  # MAPVK_VK_TO_VSC = 0
+        scan = user32.MapVirtualKeyW(vk, 0)
         ki = _KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=None)
         return INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=ki))
 
-    # Release any stuck modifier keys before sending paste
     modifier_keys = (
         VK_MENU, VK_LMENU, VK_RMENU,
         VK_CONTROL, VK_LCONTROL, VK_RCONTROL,
@@ -387,19 +493,13 @@ def _send_paste_keys(*, is_terminal: bool) -> None:  # pragma: no cover - Window
                 alt_was_down = True
             release_events.append(_make_key_event(vk, KEYEVENTF_KEYUP))
 
-    # If Alt was held, the foreground window may be stuck in menu-bar mode.
-    # Ensure we have a clean foreground window before sending Ctrl+V.
     hwnd_before = user32.GetForegroundWindow()
-
-    events = []
-    events.extend(release_events)
-
-    # Build paste sequence: Ctrl down, (Shift down for terminal), V down/up, (Shift up), Ctrl up
+    events = list(release_events)
     events.append(_make_key_event(VK_CONTROL))
     if is_terminal:
         events.append(_make_key_event(VK_SHIFT))
     events.append(_make_key_event(VK_V))
-    time.sleep(0.015)  # 15ms gap between key-down and key-up for V
+    time.sleep(0.015)
     events.append(_make_key_event(VK_V, KEYEVENTF_KEYUP))
     if is_terminal:
         events.append(_make_key_event(VK_SHIFT, KEYEVENTF_KEYUP))
@@ -410,8 +510,7 @@ def _send_paste_keys(*, is_terminal: bool) -> None:  # pragma: no cover - Window
     err = ctypes.get_last_error()
     hwnd_after = user32.GetForegroundWindow()
 
-    log = get_cadence_logger(__name__)
-    log.info(
+    get_cadence_logger(__name__).info(
         "send_input_sent=%d expected=%d err=%d hwnd_before=%d hwnd_after=%d alt_was_down=%s",
-        sent, len(events), err, hwnd_before, hwnd_after, alt_was_down
+        sent, len(events), err, hwnd_before, hwnd_after, alt_was_down,
     )

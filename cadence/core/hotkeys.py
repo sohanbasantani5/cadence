@@ -1,15 +1,20 @@
-"""Native Windows low-level keyboard hook (WH_KEYBOARD_LL) for Hold, Toggle, Escape, and Win+1/2/3 shortcuts."""
+"""Cross-platform global hotkey manager: Win32 WH_KEYBOARD_LL on Windows, pynput on macOS & Linux."""
 
 from __future__ import annotations
 
 import ctypes
 import logging
 import os
+import sys
 import threading
 import time
-from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Callable
+
+try:
+    from ctypes import wintypes
+except Exception:  # pragma: no cover - non-Windows hosts
+    wintypes = None  # type: ignore[assignment]
 
 from cadence.config import get_app_data_dir
 
@@ -19,9 +24,8 @@ if not _LOG.handlers:
     _handler = logging.FileHandler(get_app_data_dir() / "cadence.log", encoding="utf-8")
     _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     _LOG.addHandler(_handler)
-    _LOG.propagate = False  # don't double-log through the root cadence handler
+    _LOG.propagate = False
 
-# Virtual key map for common keys and modifiers on Windows
 VK_MAP: dict[str, int] = {
     "esc": 0x1B,
     "escape": 0x1B,
@@ -40,15 +44,17 @@ VK_MAP: dict[str, int] = {
     "alt": 0x12,
     "lalt": 0xA4,
     "ralt": 0xA5,
+    "option": 0x12,
     "win": 0x5B,
     "lwin": 0x5B,
     "rwin": 0x5C,
     "meta": 0x5B,
+    "cmd": 0x5B,
+    "super": 0x5B,
     "`": 0xC0,
     "grave": 0xC0,
 }
 
-# Add digits 0-9, letters A-Z, and F1-F12
 for _d in range(10):
     VK_MAP[str(_d)] = 0x30 + _d
 for _i in range(26):
@@ -64,6 +70,7 @@ MODIFIER_CANONICAL: dict[str, str] = {
     "alt": "alt",
     "lalt": "alt",
     "ralt": "alt",
+    "option": "alt",
     "shift": "shift",
     "lshift": "shift",
     "rshift": "shift",
@@ -71,6 +78,7 @@ MODIFIER_CANONICAL: dict[str, str] = {
     "lwin": "win",
     "rwin": "win",
     "meta": "win",
+    "cmd": "win",
     "super": "win",
 }
 
@@ -92,7 +100,7 @@ VK_TO_MODIFIER: dict[int, str] = {
 @dataclass(frozen=True)
 class HotkeyBinding:
     modifiers: frozenset[str]
-    trigger_vk: int | None  # None means modifier-only shortcut (e.g. just "win")
+    trigger_vk: int | None
     raw: str
 
     def matches(self, active_mods: set[str], vk: int) -> bool:
@@ -102,7 +110,7 @@ class HotkeyBinding:
 
 
 def parse_hotkey(spec: str) -> HotkeyBinding | None:
-    """Parse strings like 'win+1', 'alt+2', 'ctrl+shift+space', 'win', or 'esc'."""
+    """Parse strings like 'win+1', 'alt+2', 'cmd+1', 'ctrl+shift+space', 'win', or 'esc'."""
     parts = [p.strip().lower() for p in spec.split("+") if p.strip()]
     if not parts:
         return None
@@ -120,8 +128,46 @@ def parse_hotkey(spec: str) -> HotkeyBinding | None:
     return HotkeyBinding(modifiers=frozenset(mods), trigger_vk=trigger_vk, raw=spec.lower())
 
 
+def _pynput_key_to_vk(key) -> int | None:
+    """Map a pynput Key / KeyCode on macOS or Linux into our unified VK_MAP codes."""
+    name = getattr(key, "name", None)
+    if name:
+        n = str(name).lower()
+        mapping = {
+            "esc": 0x1B,
+            "space": 0x20,
+            "tab": 0x09,
+            "enter": 0x0D,
+            "backspace": 0x08,
+            "caps_lock": 0x14,
+            "shift": 0x10,
+            "shift_l": 0xA0,
+            "shift_r": 0xA1,
+            "ctrl": 0x11,
+            "ctrl_l": 0xA2,
+            "ctrl_r": 0xA3,
+            "alt": 0x12,
+            "alt_l": 0xA4,
+            "alt_r": 0xA5,
+            "alt_gr": 0xA5,
+            "cmd": 0x5B,
+            "cmd_l": 0x5B,
+            "cmd_r": 0x5C,
+        }
+        if n in mapping:
+            return mapping[n]
+        if n in VK_MAP:
+            return VK_MAP[n]
+    char = getattr(key, "char", None)
+    if char and isinstance(char, str):
+        c = char.lower()
+        if c in VK_MAP:
+            return VK_MAP[c]
+    return None
+
+
 class GlobalHotkeyManager:
-    """Intercepts Windows global hotkeys (including Win+1/2/3) on a dedicated Win32 message thread."""
+    """Intercepts global hotkeys on Windows (WH_KEYBOARD_LL), macOS (pynput/Quartz), and Linux (pynput/X11)."""
 
     def __init__(
         self,
@@ -145,7 +191,7 @@ class GlobalHotkeyManager:
         self._lock = threading.RLock()
         self._bindings: dict[str, HotkeyBinding | None] = {
             "hold": parse_hotkey("alt+1"),
-            "toggle": parse_hotkey("alt+2"),
+            "toggle": parse_hotkey("ctrl+2"),
             "cancel": parse_hotkey("esc"),
             "copy_last": parse_hotkey("alt+3"),
             "open_app": parse_hotkey("alt+shift+c"),
@@ -153,12 +199,11 @@ class GlobalHotkeyManager:
         self._active_mods: set[str] = set()
         self._hold_active = False
         self._pressed_triggers: set[int] = set()
-        # Physical key-down tracking makes key-repeat filtering independent of
-        # whether a matching keyup was ever delivered (e.g. focus changes).
         self._down_vks: set[int] = set()
         self._last_fire: dict[str, float] = {}
         self._thread: threading.Thread | None = None
         self._thread_id: int = 0
+        self._pynput_listener = None
         self._running = False
 
     def update_bindings(self, mapping: dict[str, str]) -> None:
@@ -169,27 +214,59 @@ class GlobalHotkeyManager:
             _LOG.info("bindings updated: %s", {k: (v.raw if v else None) for k, v in self._bindings.items()})
 
     def start(self) -> None:
-        if os.name != "nt":
-            return
         with self._lock:
             if self._running:
                 return
             self._running = True
-            self._thread = threading.Thread(target=self._run_win32_loop, name="CadenceHotkeyHook", daemon=True)
-            self._thread.start()
-            _LOG.info("hotkey hook thread started")
+            if os.name == "nt":
+                self._thread = threading.Thread(target=self._run_win32_loop, name="CadenceHotkeyHook", daemon=True)
+                self._thread.start()
+                _LOG.info("hotkey hook thread started (win32)")
+            else:
+                self._start_posix_listener()
 
     def stop(self) -> None:
-        if os.name != "nt":
-            return
         with self._lock:
             self._running = False
             tid = self._thread_id
-        if tid:
+            listener = self._pynput_listener
+            self._pynput_listener = None
+        if os.name == "nt" and tid:
             try:
-                ctypes.windll.user32.PostThreadMessageW(tid, 0x0012, 0, 0)  # WM_QUIT
+                ctypes.windll.user32.PostThreadMessageW(tid, 0x0012, 0, 0)
             except Exception:
                 pass
+        if listener is not None:
+            try:
+                listener.stop()
+            except Exception:
+                pass
+
+    def _start_posix_listener(self) -> None:  # pragma: no cover - macOS/Linux live hook
+        try:
+            from pynput import keyboard as pynput_kb
+        except ImportError:
+            _LOG.warning("pynput not installed; global hotkeys unavailable on %s", sys.platform)
+            return
+
+        def _on_press(key) -> None:
+            vk = _pynput_key_to_vk(key)
+            if vk is not None:
+                self._handle_key_event(vk, is_down=True, is_up=False)
+
+        def _on_release(key) -> None:
+            vk = _pynput_key_to_vk(key)
+            if vk is not None:
+                self._handle_key_event(vk, is_down=False, is_up=True)
+
+        try:
+            listener = pynput_kb.Listener(on_press=_on_press, on_release=_on_release)
+            listener.daemon = True
+            listener.start()
+            self._pynput_listener = listener
+            _LOG.info("global hotkey listener started (%s via pynput)", sys.platform)
+        except Exception:
+            _LOG.exception("failed to start %s hotkey listener", sys.platform)
 
     def _run_win32_loop(self) -> None:  # pragma: no cover - Windows-only hook
         try:
@@ -230,7 +307,7 @@ class GlobalHotkeyManager:
                     is_down = w_param in (WM_KEYDOWN, WM_SYSKEYDOWN)
                     is_up = w_param in (WM_KEYUP, WM_SYSKEYUP)
                     if self._handle_key_event(vk, is_down=is_down, is_up=is_up):
-                        return 1  # Swallow matched shortcut so Windows taskbar doesn't hijack Win+1
+                        return 1
                 return user32.CallNextHookEx(None, n_code, w_param, l_param)
 
             callback = HOOKPROC(low_level_proc)
@@ -254,7 +331,6 @@ class GlobalHotkeyManager:
             _LOG.exception("hotkey hook exception")
 
     def _debounce(self, name: str, *, repeating: bool, now: float, min_interval: float = 0.15) -> bool:
-        """Fire once per physical press, with a short guard against double-firing."""
         if repeating:
             return False
         previous = self._last_fire.get(name, 0.0)
@@ -264,7 +340,6 @@ class GlobalHotkeyManager:
         return True
 
     def _handle_key_event(self, vk: int, *, is_down: bool, is_up: bool) -> bool:
-        """Process a key transition. Returns True if the event should be suppressed."""
         with self._lock:
             mod = VK_TO_MODIFIER.get(vk)
             now = time.monotonic()
@@ -274,7 +349,6 @@ class GlobalHotkeyManager:
                 if mod:
                     self._active_mods.add(mod)
 
-                # Cancel (Escape) — only active while recording
                 cancel_b = self._bindings.get("cancel")
                 if (
                     cancel_b
@@ -286,19 +360,15 @@ class GlobalHotkeyManager:
                     threading.Thread(target=self.on_cancel, daemon=True).start()
                     return True
 
-                # Hold to talk
                 hold_b = self._bindings.get("hold")
                 if hold_b and hold_b.matches(self._active_mods, vk):
                     _LOG.info("hold match vk=%s mods=%s", vk, self._active_mods)
-                    if not self._hold_active and self._debounce(
-                        "hold", repeating=repeating, now=now
-                    ):
+                    if not self._hold_active and self._debounce("hold", repeating=repeating, now=now):
                         self._hold_active = True
                         self._pressed_triggers.add(vk)
                         threading.Thread(target=self.on_hold_start, daemon=True).start()
                     return True
 
-                # Single toggle (fire once per key press, ignore OS key-repeat)
                 toggle_b = self._bindings.get("toggle")
                 if toggle_b and toggle_b.matches(self._active_mods, vk):
                     _LOG.info("toggle match vk=%s mods=%s", vk, self._active_mods)
@@ -307,7 +377,6 @@ class GlobalHotkeyManager:
                         threading.Thread(target=self.on_toggle, daemon=True).start()
                     return True
 
-                # Copy last transcription
                 copy_b = self._bindings.get("copy_last")
                 if copy_b and copy_b.matches(self._active_mods, vk):
                     _LOG.info("copy-last match vk=%s mods=%s", vk, self._active_mods)
@@ -316,7 +385,6 @@ class GlobalHotkeyManager:
                         threading.Thread(target=self.on_copy_last, daemon=True).start()
                     return True
 
-                # Open Cadence settings/window
                 open_b = self._bindings.get("open_app")
                 if open_b and open_b.matches(self._active_mods, vk):
                     if self._debounce("open_app", repeating=repeating, now=now):
@@ -330,7 +398,6 @@ class GlobalHotkeyManager:
                 if mod:
                     self._active_mods.discard(mod)
 
-                # Release Hold-to-Talk as soon as any key in the hold binding is lifted
                 hold_b = self._bindings.get("hold")
                 if self._hold_active and hold_b:
                     lifted_trigger = hold_b.trigger_vk is not None and vk == hold_b.trigger_vk

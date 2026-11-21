@@ -1,13 +1,12 @@
-"""Cadence sound cues and local dictation audio playback.
-
-Cues are pre-rendered once as 44.1 kHz / 16-bit PCM WAV byte buffers and played
-through Win32 ``winsound`` with ``SND_MEMORY | SND_ASYNC``. Module-level bytes
-keep the buffers alive for the full duration of playback.
-"""
+"""Cross-platform sound cues and saved dictation audio playback (Windows winsound, macOS afplay, Linux paplay/aplay)."""
 
 from __future__ import annotations
 
 import io
+import shutil
+import subprocess
+import sys
+import tempfile
 import threading
 import wave
 from pathlib import Path
@@ -16,7 +15,7 @@ import numpy as np
 
 try:  # pragma: no cover - Windows only
     import winsound
-except ImportError:  # pragma: no cover - non-Windows test hosts
+except ImportError:  # pragma: no cover - non-Windows hosts
     winsound = None
 
 try:
@@ -26,12 +25,13 @@ except ImportError:  # pragma: no cover - optional in headless test environments
 
 
 SAMPLE_RATE = 44100
-VOLUME = 0.68  # ~0.68 peak — clearly audible, still clean and non-clipping
+VOLUME = 0.68
 
 _LOCK = threading.Lock()
 _playing_path: str | None = None
-# Timers keep themselves alive and reset the ▶/■ state when a WAV ends.
+_active_proc: subprocess.Popen | None = None
 _PLAY_TIMERS: set[threading.Timer] = set()
+_CUE_FILES: dict[str, Path] = {}
 
 
 def _sine_envelope_tone(
@@ -40,7 +40,6 @@ def _sine_envelope_tone(
     duration_ms: int,
     volume: float = VOLUME,
 ) -> np.ndarray:
-    """Generate a sine wave with linear frequency sweep and raised-cosine envelope."""
     n_samples = int(SAMPLE_RATE * duration_ms / 1000)
     t = np.linspace(0, duration_ms / 1000, n_samples, dtype=np.float32)
     freq = freq_start + (freq_end - freq_start) * t / (duration_ms / 1000)
@@ -58,7 +57,6 @@ def _sine_envelope_tone(
 
 
 def wav_bytes(audio: np.ndarray) -> bytes:
-    """Encode float audio as a 44.1 kHz mono 16-bit PCM WAV byte buffer."""
     pcm = np.clip(np.asarray(audio, dtype=np.float32) * 32767.0, -32768, 32767)
     pcm = pcm.astype("<i2", copy=False).tobytes()
     buffer = io.BytesIO()
@@ -70,21 +68,52 @@ def wav_bytes(audio: np.ndarray) -> bytes:
     return buffer.getvalue()
 
 
-# Persistent buffers — never garbage-collected mid-playback.
 _START_WAV: bytes = wav_bytes(_sine_envelope_tone(520, 680, 140))
 _DONE_WAV: bytes = wav_bytes(_sine_envelope_tone(660, 880, 120))
 _CANCEL_WAV: bytes = wav_bytes(_sine_envelope_tone(320, 320, 80))
 
 
-def _play_cue(data: bytes, fallback: np.ndarray) -> None:
+def _ensure_cue_file(name: str, data: bytes) -> Path:
+    path = _CUE_FILES.get(name)
+    if path and path.exists():
+        return path
+    cue_dir = Path(tempfile.gettempdir()) / "cadence_cues"
+    cue_dir.mkdir(parents=True, exist_ok=True)
+    path = cue_dir / f"{name}.wav"
+    if not path.exists():
+        path.write_bytes(data)
+    _CUE_FILES[name] = path
+    return path
+
+
+def _posix_player_cmd(wav_path: Path) -> list[str] | None:
+    if sys.platform == "darwin" and shutil.which("afplay"):
+        return ["afplay", str(wav_path)]
+    if sys.platform.startswith("linux"):
+        if shutil.which("paplay"):
+            return ["paplay", str(wav_path)]
+        if shutil.which("aplay"):
+            return ["aplay", "-q", str(wav_path)]
+    return None
+
+
+def _play_cue(name: str, data: bytes, fallback: np.ndarray) -> None:
     if winsound is not None:
         try:
             winsound.PlaySound(data, winsound.SND_MEMORY | winsound.SND_ASYNC)
             return
         except Exception:
             pass
+    if sys.platform == "darwin" or sys.platform.startswith("linux"):
+        try:
+            cue_file = _ensure_cue_file(name, data)
+            cmd = _posix_player_cmd(cue_file)
+            if cmd:
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
+        except Exception:
+            pass
     if sd is not None:
-
         def _fallback() -> None:
             try:
                 sd.play(fallback, SAMPLE_RATE)
@@ -96,23 +125,18 @@ def _play_cue(data: bytes, fallback: np.ndarray) -> None:
 
 
 def play_start_listening() -> None:
-    """Soft rising two-note pop."""
-    _play_cue(_START_WAV, _sine_envelope_tone(520, 680, 140))
+    _play_cue("start", _START_WAV, _sine_envelope_tone(520, 680, 140))
 
 
 def play_done_pasted() -> None:
-    """Crisp subtle warm chime."""
-    _play_cue(_DONE_WAV, _sine_envelope_tone(660, 880, 120))
+    _play_cue("done", _DONE_WAV, _sine_envelope_tone(660, 880, 120))
 
 
 def play_cancel_error() -> None:
-    """Soft muted low tap."""
-    _play_cue(_CANCEL_WAV, _sine_envelope_tone(320, 320, 80))
+    _play_cue("cancel", _CANCEL_WAV, _sine_envelope_tone(320, 320, 80))
 
 
 def play_test() -> None:
-    """Play all three cues off the GUI thread for the Settings test button."""
-
     def _sequence() -> None:
         import time
 
@@ -123,11 +147,6 @@ def play_test() -> None:
         play_cancel_error()
 
     threading.Thread(target=_sequence, daemon=True).start()
-
-
-# ----------------------------------------------------------------------
-# Saved dictation audio playback (▶ / ■ on feed cards)
-# ----------------------------------------------------------------------
 
 
 def _clear_playback_after(path: str, delay: float) -> None:
@@ -150,10 +169,16 @@ def is_playing(audio_path: str) -> bool:
 
 
 def stop_wav_file() -> None:
-    """Purge any in-flight playback immediately."""
-    global _playing_path
+    global _playing_path, _active_proc
     with _LOCK:
         _playing_path = None
+        proc = _active_proc
+        _active_proc = None
+    if proc is not None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
     if winsound is not None:
         try:
             winsound.PlaySound(None, winsound.SND_PURGE)
@@ -167,8 +192,7 @@ def stop_wav_file() -> None:
 
 
 def play_wav_file(audio_path: str | Path) -> bool:
-    """Play a saved local WAV. Returns False when the file is missing/purged."""
-    global _playing_path
+    global _playing_path, _active_proc
     path = Path(audio_path)
     if not path.is_file():
         return False
@@ -182,6 +206,17 @@ def play_wav_file(audio_path: str | Path) -> bool:
         try:
             winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC)
             with _LOCK:
+                _playing_path = str(path)
+            _clear_playback_after(str(path), duration + 0.1)
+            return True
+        except Exception:
+            pass
+    cmd = _posix_player_cmd(path)
+    if cmd:
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with _LOCK:
+                _active_proc = proc
                 _playing_path = str(path)
             _clear_playback_after(str(path), duration + 0.1)
             return True

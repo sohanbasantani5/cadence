@@ -1,0 +1,40 @@
+name: Build Cadence Installers (macOS DMG + Linux DEB)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build Cadence-macOS.dmg
+        run: |
+          chmod +x build_mac.sh
+          ./build_mac.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Cadence-macOS-DMG
+          path: dist/Cadence-macOS.dmg
+
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build Cadence-Linux-Mint.deb
+        run: |
+          chmod +x build_linux_deb.sh
+          ./build_linux_deb.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Cadence-Linux-Mint-DEB
+          path: dist/*.deb
