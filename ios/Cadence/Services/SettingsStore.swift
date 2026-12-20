@@ -1,0 +1,66 @@
+import Combine
+import Foundation
+
+/// User preferences. Non-secret values live in UserDefaults; every API key is
+/// read from and written to the Keychain only.
+final class SettingsStore: ObservableObject {
+    static let whisperModels = ["whisper-large-v3", "whisper-large-v3-turbo"]
+
+    @Published var theme: CadenceTheme = .warmCream {
+        didSet { defaults.set(theme.rawValue, forKey: Keys.theme) }
+    }
+    @Published var languageMode: LanguageMode = .auto {
+        didSet { defaults.set(languageMode.rawValue, forKey: Keys.languageMode) }
+    }
+    @Published var groqModel: String = "whisper-large-v3" {
+        didSet { defaults.set(groqModel, forKey: Keys.groqModel) }
+    }
+    @Published var cleanupEnabled: Bool = true {
+        didSet { defaults.set(cleanupEnabled, forKey: Keys.cleanupEnabled) }
+    }
+    @Published var copyToClipboard: Bool = true {
+        didSet { defaults.set(copyToClipboard, forKey: Keys.copyToClipboard) }
+    }
+    @Published var nvidiaModel: String = "nvidia/nemotron-3.5-lightning-30b-a3b" {
+        didSet { defaults.set(nvidiaModel, forKey: Keys.nvidiaModel) }
+    }
+
+    // API keys: the published copies exist for the UI only; disk is always Keychain.
+    @Published var groqKey: String = "" {
+        didSet { KeychainStore.save(groqKey, for: .groq) }
+    }
+    @Published var nvidiaKey: String = "" {
+        didSet { KeychainStore.save(nvidiaKey, for: .nvidia) }
+    }
+    @Published var openrouterKey: String = "" {
+        didSet { KeychainStore.save(openrouterKey, for: .openrouter) }
+    }
+    @Published var geminiKey: String = "" {
+        didSet { KeychainStore.save(geminiKey, for: .gemini) }
+    }
+
+    private let defaults = UserDefaults.standard
+
+    private enum Keys {
+        static let theme = "theme"
+        static let languageMode = "language_mode"
+        static let groqModel = "groq_model"
+        static let cleanupEnabled = "cleanup_enabled"
+        static let copyToClipboard = "copy_to_clipboard"
+        static let nvidiaModel = "nvidia_model"
+    }
+
+    init() {
+        theme = CadenceTheme(rawValue: defaults.string(forKey: Keys.theme) ?? "") ?? .warmCream
+        languageMode = LanguageMode(rawValue: defaults.string(forKey: Keys.languageMode) ?? "") ?? .auto
+        groqModel = defaults.string(forKey: Keys.groqModel) ?? "whisper-large-v3"
+        cleanupEnabled = defaults.object(forKey: Keys.cleanupEnabled) as? Bool ?? true
+        copyToClipboard = defaults.object(forKey: Keys.copyToClipboard) as? Bool ?? true
+        nvidiaModel = defaults.string(forKey: Keys.nvidiaModel) ?? "nvidia/nemotron-3.5-lightning-30b-a3b"
+
+        groqKey = KeychainStore.load(.groq)
+        nvidiaKey = KeychainStore.load(.nvidia)
+        openrouterKey = KeychainStore.load(.openrouter)
+        geminiKey = KeychainStore.load(.gemini)
+    }
+}

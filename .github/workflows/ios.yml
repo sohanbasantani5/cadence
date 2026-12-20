@@ -1,0 +1,57 @@
+name: Build iOS IPA (unsigned)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    # Never let the iOS build block the Windows / Linux / macOS desktop installers.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Archive Cadence (unsigned)
+        working-directory: ios
+        run: |
+          xcodebuild -project Cadence.xcodeproj -scheme Cadence \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/Cadence.xcarchive archive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM=""
+
+      - name: Package unsigned IPA
+        working-directory: ios
+        run: |
+          mkdir -p Payload
+          cp -R build/Cadence.xcarchive/Products/Applications/Cadence.app Payload/
+          zip -r ../Cadence-iOS-unsigned.ipa Payload
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cadence-iOS-unsigned.ipa
+          path: Cadence-iOS-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Attach IPA to the GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        continue-on-error: true
+        with:
+          files: Cadence-iOS-unsigned.ipa
+          fail_on_unmatched_files: false
