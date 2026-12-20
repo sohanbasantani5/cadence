@@ -77,16 +77,8 @@ final class KeyboardModel: ObservableObject {
         }
     }
 
-    /// Walk the responder chain to `openURL:` (keyboard extensions cannot use UIApplication directly).
+    /// Open a deep link through the keyboard controller's modern responder-chain call.
     private func open(_ url: URL) {
-        let selector = NSSelectorFromString("openURL:")
-        var responder: UIResponder? = controller
-        while let current = responder {
-            if current.responds(to: selector) {
-                _ = current.perform(selector, with: url)
-                return
-            }
-            responder = current.next
-        }
+        (controller as? KeyboardViewController)?.openCadenceURL(url)
     }
 }

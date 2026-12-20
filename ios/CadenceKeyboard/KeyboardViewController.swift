@@ -7,6 +7,9 @@ final class KeyboardViewController: UIInputViewController {
     private var model: KeyboardModel!
     private var hosting: UIHostingController<KeyboardView>!
 
+    private typealias OpenURLOptionsFunction =
+        @convention(c) (NSObject, Selector, NSURL, NSDictionary, UnsafeMutableRawPointer?) -> Void
+
     override func viewDidLoad() {
         super.viewDidLoad()
 
@@ -28,11 +31,12 @@ final class KeyboardViewController: UIInputViewController {
             hosting.view.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
 
-        let height = view.heightAnchor.constraint(equalToConstant: 300)
+        // 48 toolbar + 4 x 44 keys + 4 x 9 spacing + 12 padding = 272.
+        let height = view.heightAnchor.constraint(equalToConstant: 272)
         height.priority = .defaultHigh
         height.isActive = true
 
-        hosting.view.backgroundColor = UIColor(red: 20 / 255, green: 18 / 255, blue: 16 / 255, alpha: 1)
+        hosting.view.backgroundColor = UIColor(red: 28 / 255, green: 26 / 255, blue: 24 / 255, alpha: 1)
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -48,5 +52,27 @@ final class KeyboardViewController: UIInputViewController {
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
         model.hasFullAccess = hasFullAccess
+    }
+
+    /// Open a `cadence://` deep link from the keyboard on iOS 18+.
+    ///
+    /// The old one-argument `openURL:` selector is ignored on modern iOS. The
+    /// options/completionHandler variant still works through the responder chain:
+    /// the keyboard extension cannot link UIApplication, but the host application
+    /// object is reachable and responds to the selector.
+    func openCadenceURL(_ url: URL) {
+        let selector = sel_registerName("openURL:options:completionHandler:")
+        var responder: UIResponder? = self
+        while let current = responder {
+            if let application = current as? UIApplication, application.responds(to: selector) {
+                let implementation = application.method(for: selector)
+                let openURL = unsafeBitCast(implementation, to: OpenURLOptionsFunction.self)
+                openURL(application, selector, url as NSURL, [:] as NSDictionary, nil)
+                return
+            }
+            responder = current.next
+        }
+        // Last resort: extension context (works when the host allows it).
+        extensionContext?.open(url, completionHandler: nil)
     }
 }

@@ -1,13 +1,23 @@
 import SwiftUI
 
-/// The Cadence keyboard: espresso toolbar, dictation hand-off, QWERTY / numpad.
+/// Cadence keyboard: a single compact toolbar plus tactile QWERTY / 123 keycaps.
 struct KeyboardView: View {
     @ObservedObject var model: KeyboardModel
 
-    private let espresso = Color(hex: 0x141210)
+    private let keyboardBackground = Color(hex: 0x1C1A18)
+    private let keyFill = Color(hex: 0x3A3632)
+    private let specialFill = Color(hex: 0x2C2926)
+    private let pasteFill = Color(hex: 0x2E2B28)
     private let warmWhite = Color(hex: 0xFAF8F5)
-    private let keyFill = Color(hex: 0x2A2724)
-    private let specialFill = Color(hex: 0x3A3530)
+    private let espresso = Color(hex: 0x141210)
+    private let keyShadow = Color(hex: 0x0F0E0D)
+    private let amber = Color(hex: 0xD9AD62)
+
+    private let keyHeight: CGFloat = 44
+    private let keyRadius: CGFloat = 6
+    private let rowSpacing: CGFloat = 9
+    private let keySpacing: CGFloat = 6
+    private let sideKeyWidth: CGFloat = 46
 
     private let letters: [[String]] = [
         ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
@@ -22,175 +32,200 @@ struct KeyboardView: View {
     ]
 
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: rowSpacing) {
             toolbar
-            if !model.hasFullAccess {
-                HStack {
-                    Text("Allow Full Access for dictation")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(Color(hex: 0xD9AD62))
-                    Spacer()
-                }
-                .padding(.horizontal, 8)
-            }
-            if let chip = model.pasteChip {
-                HStack {
-                    Button {
-                        model.insertPasteChip()
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "doc.on.clipboard")
-                            Text("Paste last")
-                                .lineLimit(1)
-                        }
-                        .font(.system(size: 11, weight: .medium))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Capsule().fill(keyFill))
-                        .foregroundStyle(warmWhite.opacity(0.9))
-                    }
-                    .buttonStyle(.plain)
-                    Spacer()
-                }
-                .padding(.horizontal, 8)
-            }
             if model.isNumberPad {
                 numberPad
             } else {
                 letterPad
             }
         }
-        .padding(.horizontal, 5)
-        .padding(.top, 6)
-        .padding(.bottom, 4)
-        .background(espresso)
+        .padding(.horizontal, 6)
+        .padding(.top, 4)
+        .padding(.bottom, 8)
+        .background(keyboardBackground)
     }
 
-    // MARK: - Toolbar
+    // MARK: - Single top toolbar (48pt)
 
     private var toolbar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Button {
                 model.openSettings()
             } label: {
-                Image(systemName: "gearshape.fill")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(warmWhite.opacity(0.85))
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(warmWhite)
+                    .frame(width: 38, height: 38)
             }
             .buttonStyle(.plain)
 
-            Spacer()
+            if !model.hasFullAccess {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(amber)
+            }
+
+            Spacer(minLength: 4)
+
+            if model.pasteChip != nil {
+                Button {
+                    model.insertPasteChip()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "doc.on.clipboard")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("Paste last")
+                            .font(.system(size: 12, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: 28)
+                    .background(Capsule().fill(pasteFill))
+                    .foregroundStyle(warmWhite)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Spacer(minLength: 4)
 
             Button {
                 model.startCadence()
             } label: {
-                HStack(spacing: 6) {
+                ZStack {
+                    Circle().fill(warmWhite)
                     Image(systemName: "mic.fill")
-                    Text("Start Cadence")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(espresso)
                 }
-                .font(.system(size: 13, weight: .semibold))
-                .padding(.horizontal, 14)
-                .padding(.vertical, 7)
-                .background(Capsule().fill(Color.cadenceIndigo))
-                .foregroundStyle(warmWhite)
-            }
-            .buttonStyle(.plain)
-
-            Spacer()
-
-            Button {
-                model.dismissKeyboard()
-            } label: {
-                Image(systemName: "keyboard.chevron.compact.down")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(warmWhite.opacity(0.85))
+                .frame(width: 38, height: 38)
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 8)
+        .frame(height: 48)
+        .padding(.horizontal, 4)
     }
 
-    // MARK: - Layouts
+    // MARK: - Letter layout
 
     private var letterPad: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: rowSpacing) {
             keyRow(letters[0])
             keyRow(letters[1])
-            HStack(spacing: 5) {
-                iconKey(model.isShifted ? "shift.fill" : "shift") {
+                .padding(.horizontal, 18)
+            HStack(spacing: keySpacing) {
+                iconKey(model.isShifted ? "shift.fill" : "shift",
+                        fill: model.isShifted ? warmWhite : specialFill,
+                        tint: model.isShifted ? espresso : warmWhite) {
                     model.isShifted.toggle()
                 }
+                .frame(width: sideKeyWidth)
                 ForEach(letters[2], id: \.self) { character in
                     key(character) { model.insert(character) }
                 }
-                iconKey("delete.left") { model.backspace() }
+                iconKey("delete.left", fill: specialFill) { model.backspace() }
+                    .frame(width: sideKeyWidth)
             }
-            HStack(spacing: 5) {
-                key("123", special: true) { model.isNumberPad = true }
-                iconKey("globe") { model.globe() }
-                key("space") { model.space() }
-                key("return", special: true) { model.returnKey() }
+            HStack(spacing: keySpacing) {
+                key("123", fill: specialFill, fontSize: 16) { model.isNumberPad = true }
+                    .frame(width: sideKeyWidth)
+                spacebar
+                iconKey("return", fill: specialFill) { model.returnKey() }
+                    .frame(width: 52)
             }
         }
     }
 
+    // MARK: - Number layout
+
     private var numberPad: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: rowSpacing) {
             ForEach(numbers, id: \.self) { row in
-                HStack(spacing: 5) {
+                HStack(spacing: keySpacing) {
                     ForEach(row, id: \.self) { character in
                         key(character) { model.insert(character) }
                     }
                 }
             }
-            HStack(spacing: 5) {
-                key("ABC", special: true) { model.isNumberPad = false }
-                iconKey("globe") { model.globe() }
-                key("space") { model.space() }
-                iconKey("delete.left") { model.backspace() }
-                key("return", special: true) { model.returnKey() }
+            HStack(spacing: keySpacing) {
+                key("ABC", fill: specialFill, fontSize: 16) { model.isNumberPad = false }
+                    .frame(width: sideKeyWidth)
+                spacebar
+                iconKey("delete.left", fill: specialFill) { model.backspace() }
+                    .frame(width: sideKeyWidth)
+                iconKey("return", fill: specialFill) { model.returnKey() }
+                    .frame(width: 52)
             }
         }
     }
 
     private func keyRow(_ row: [String]) -> some View {
-        HStack(spacing: 5) {
+        HStack(spacing: keySpacing) {
             ForEach(row, id: \.self) { character in
                 key(character) { model.insert(character) }
             }
         }
     }
 
-    // MARK: - Key primitives
-
-    private func key(_ label: String, special: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(label)
-                .font(.system(size: 15, weight: .regular))
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
+    private var spacebar: some View {
+        Button {
+            model.space()
+        } label: {
+            Text("Cadence")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(warmWhite.opacity(0.92))
                 .frame(maxWidth: .infinity)
-                .frame(height: 38)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(special ? specialFill : keyFill)
-                )
-                .foregroundStyle(warmWhite)
+                .frame(height: keyHeight)
+                .background(keycap(keyFill))
         }
         .buttonStyle(.plain)
     }
 
-    private func iconKey(_ systemName: String, action: @escaping () -> Void) -> some View {
+    // MARK: - Key primitives
+
+    private func key(
+        _ label: String,
+        fill: Color? = nil,
+        fontSize: CGFloat = 21,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
-            Image(systemName: systemName)
-                .font(.system(size: 14, weight: .medium))
-                .frame(maxWidth: .infinity)
-                .frame(height: 38)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous).fill(specialFill)
-                )
+            Text(label)
+                .font(.system(size: fontSize, weight: .regular))
                 .foregroundStyle(warmWhite)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .frame(maxWidth: .infinity)
+                .frame(height: keyHeight)
+                .background(keycap(fill ?? keyFill))
         }
         .buttonStyle(.plain)
+    }
+
+    private func iconKey(
+        _ systemName: String,
+        fill: Color? = nil,
+        tint: Color? = nil,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(tint ?? warmWhite)
+                .frame(maxWidth: .infinity)
+                .frame(height: keyHeight)
+                .background(keycap(fill ?? specialFill))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func keycap(_ fill: Color) -> some View {
+        RoundedRectangle(cornerRadius: keyRadius, style: .continuous)
+            .fill(fill)
+            .shadow(color: keyShadow, radius: 0, x: 0, y: 1)
+            .overlay(
+                RoundedRectangle(cornerRadius: keyRadius, style: .continuous)
+                    .stroke(Color.white.opacity(0.06), lineWidth: 0.5)
+            )
     }
 }

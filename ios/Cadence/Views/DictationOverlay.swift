@@ -1,74 +1,89 @@
 import SwiftUI
 
-/// Full-screen dictation surface: listening pill, processing pill, result card.
+/// Full-screen dictation surface: espresso listening canvas, processing pill, result card.
 struct DictationOverlay: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var settings: SettingsStore
 
     var body: some View {
         let palette = ThemePalette.palette(for: settings.theme)
-        ZStack {
-            Color.black.opacity(0.22).ignoresSafeArea()
-            VStack {
-                Spacer()
-                content(palette: palette)
-                Spacer()
+        Group {
+            switch model.phase {
+            case .listening:
+                listeningScreen
+            case .processing:
+                processingScreen
+            case .result:
+                dimmed { resultCard(palette: palette) }
+            case .error(let message):
+                dimmed { errorCard(message, palette: palette) }
+            case .idle:
+                EmptyView()
             }
-            .padding(20)
-        }
-    }
-
-    @ViewBuilder
-    private func content(palette: ThemePalette) -> some View {
-        switch model.phase {
-        case .listening:
-            listening
-        case .processing:
-            processing
-        case .result:
-            resultCard(palette: palette)
-        case .error(let message):
-            errorCard(message, palette: palette)
-        case .idle:
-            EmptyView()
         }
     }
 
     // MARK: - Listening
 
-    private var listening: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 10) {
-                CircleChip(style: .cancel) { model.cancelDictation() }
-                PillWaveform(levels: model.recorder.levels)
-                    .frame(height: 26)
-                CircleChip(style: .confirm) { model.finishDictation() }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .frame(maxWidth: 320)
-            .background(Capsule().fill(Color.cadenceEspresso))
+    private var listeningScreen: some View {
+        ZStack {
+            Color.cadenceEspresso.ignoresSafeArea()
 
-            Text(cadenceTimeString(model.recorder.elapsed))
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundStyle(.secondary)
+            VStack {
+                HStack {
+                    CircleChip(style: .cancel, size: 34) { model.cancelDictation() }
+                    Spacer()
+                    CircleChip(style: .confirm, size: 34) { model.finishDictation() }
+                }
+                .padding(.horizontal, 22)
+                .padding(.top, 10)
+
+                Spacer()
+
+                VStack(spacing: 18) {
+                    PillWaveform(levels: model.recorder.levels)
+                        .frame(width: 220, height: 46)
+
+                    VStack(spacing: 4) {
+                        Text("Listening")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(Color.cadenceWarmWhite)
+                        Text("iPhone Microphone")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Color(hex: 0x9C968C))
+                        Text(cadenceTimeString(model.recorder.elapsed))
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Color(hex: 0x6E6A63))
+                            .padding(.top, 2)
+                    }
+                }
+
+                Spacer()
+            }
         }
     }
 
     // MARK: - Processing
 
-    private var processing: some View {
-        HStack(spacing: 12) {
-            PillWaveform(levels: model.recorder.levels, muted: true)
-                .frame(width: 90, height: 22)
-            EightSpokeSpinner()
+    private var processingScreen: some View {
+        ZStack {
+            Color.cadenceEspresso.ignoresSafeArea()
+            HStack(spacing: 14) {
+                PillWaveform(levels: model.recorder.levels, muted: true)
+                    .frame(width: 110, height: 24)
+                EightSpokeSpinner()
+            }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(Capsule().fill(Color.cadenceEspresso))
     }
 
-    // MARK: - Result
+    // MARK: - Cards
+
+    private func dimmed<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        ZStack {
+            Color.black.opacity(0.28).ignoresSafeArea()
+            content().padding(20)
+        }
+    }
 
     private func resultCard(palette: ThemePalette) -> some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -110,8 +125,6 @@ struct DictationOverlay: View {
                 .stroke(palette.border, lineWidth: 1)
         )
     }
-
-    // MARK: - Error
 
     private func errorCard(_ message: String, palette: ThemePalette) -> some View {
         VStack(alignment: .leading, spacing: 10) {

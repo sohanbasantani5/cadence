@@ -99,17 +99,18 @@ struct CircleChip: View {
     enum Style { case cancel, confirm }
 
     let style: Style
+    var size: CGFloat = 26
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             ZStack {
-                Circle().fill(isCancel ? Color(hex: 0x38332E) : Color.cadenceWarmWhite)
+                Circle().fill(isCancel ? Color(hex: 0x4A4642) : Color(hex: 0xFAF8F5))
                 Image(systemName: isCancel ? "xmark" : "checkmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(isCancel ? Color.cadenceWarmWhite : Color.cadenceEspresso)
+                    .font(.system(size: max(10, size * 0.34), weight: .bold))
+                    .foregroundStyle(isCancel ? Color(hex: 0xFAF8F5) : Color(hex: 0x141210))
             }
-            .frame(width: 26, height: 26)
+            .frame(width: size, height: size)
         }
         .buttonStyle(.plain)
     }
