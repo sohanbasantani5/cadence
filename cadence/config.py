@@ -39,6 +39,13 @@ def get_db_path() -> Path:
     return get_app_data_dir() / "cadence.db"
 
 
+def get_meetings_dir() -> Path:
+    """Local meeting recordings: %APPDATA%\\Cadence\\meetings\\<meeting_id>\\ (100% local)."""
+    meetings = get_app_data_dir() / "meetings"
+    meetings.mkdir(parents=True, exist_ok=True)
+    return meetings
+
+
 def get_cadence_logger(name: str) -> logging.Logger:
     root = logging.getLogger("cadence")
     if not root.handlers:
@@ -70,6 +77,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "parakeet_http_url": "http://127.0.0.1:8000/v1/audio/transcriptions",
     "asr_cloud_url": "https://api.groq.com/openai/v1/audio/transcriptions",
     "asr_cloud_model": "whisper-large-v3",  # best on slow speech / Hinglish; turbo = lowest latency
+    "asr_language": "auto",  # auto omits language; en; hi
     "asr_cloud_api_key": "",
     # Which of the 3 local English models is active
     "asr_model_id": "parakeet_v3",
@@ -81,6 +89,8 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "auto_learn_dictionary": "true",
     "ask_before_saving_words": "true",  # confirm each new word before it enters the dictionary
     # Cleanup fallback chain: Groq (llm_*) -> OpenRouter -> Gemini on 429/5xx/timeout
+    "nvidia_api_key": "",
+    "nvidia_model": "nvidia/nemotron-3.5-lightning-30b-a3b",
     "openrouter_api_key": "",
     "openrouter_model": "openrouter/free",
     "gemini_api_key": "",

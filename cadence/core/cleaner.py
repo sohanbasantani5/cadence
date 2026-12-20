@@ -1,4 +1,4 @@
-"""Fast LLM transcript cleaner: Groq -> OpenRouter -> Gemini fallback, Hinglish-aware, word learning."""
+"""Fast LLM transcript cleaner: Groq -> NVIDIA NIM -> OpenRouter -> Gemini fallback, Hinglish-aware."""
 
 from __future__ import annotations
 
@@ -15,6 +15,9 @@ _LOG = get_cadence_logger(__name__)
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
+NVIDIA_DEFAULT_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
+NVIDIA_FALLBACK_MODEL = "meta/llama-3.3-70b-instruct"
 # OpenRouter's Free Models Router: survives free-model removals/additions.
 OPENROUTER_FREE_ROUTER = "openrouter/free"
 
@@ -43,7 +46,7 @@ SYSTEM_PROMPT = """You are Cadence's dictation editor. Turn the raw speech-to-te
 Rules:
 1. Fumbles: delete stutters, repeated words, false starts, restarts and fillers (um, uh, er, hmm, like, you know, I mean, matlab, yaani, basically, woh, na) so each sentence reads crisp and intentional. Keep the meaning and tone.
 2. Self-corrections: keep only the final intended version. "Send it Tuesday, actually no, Thursday" -> "Send it Thursday."
-3. Hinglish: when the speaker mixes Hindi and English, write Hindi words in Roman script ONLY — never Devanagari. Transliterate any Devanagari to Roman. Use common spellings: jab, hum, aur, haan, nahi, theek hai, chalte hai, kya, kyunki, jahan tak mujhe pata hai. Do not translate Hinglish into English.
+3. Hinglish: keep Roman Hinglish sentences verbatim. "aaj main kaam nahi karunga" -> "Aaj main kaam nahi karunga." Never translate Hinglish into English, never Devanagari. Convert every Devanagari character into natural Roman Hinglish. Spellings: jab, hum, aur, haan, nahi, theek hai, chalte hai, kya, kyunki, bhai, matlab, jahan tak mujhe pata hai.
 4. Spoken web/tech terms: write them in their real form — "hugging face dot co" -> huggingface.co, "github dot com" -> github.com, "npm run dev", "localhost colon 3000" -> localhost:3000, and modern AI/tool names (Claude Code, Cursor, Muse AI, Udyam).
 5. Fix grammar, capitalization and punctuation naturally.
 6. Dictionary: spell every User Dictionary term exactly as given. An entry "X -> Y" means when you hear X, write Y.
@@ -63,6 +66,27 @@ _FAST_GROQ_MODELS = (
 )
 
 _DEVANAGARI = re.compile(r"[\u0900-\u097F]")
+
+
+_CLI = re.compile(
+    r"^(npm( run (dev|build)| install)?|npx|pnpm|yarn|git (status|add|commit|push|pull|clone)|"
+    r"pip install\b.*|python|pytest|node|cargo|docker compose\b.*|cd\b.*|ls|dir|mkdir\b.*|cat\b.*|"
+    r"powershell|bash|curl\b.*|localhost\b.*|venv)[.!]?$",
+    re.IGNORECASE,
+)
+_TERMINALS = ("powershell", "windows terminal", "cmd", "bash")
+
+
+def polish_cli(text: str, target_app: str = "") -> str:
+    """Exact lowercase CLI, no trailing period, for a command or a terminal window."""
+    raw = (text or "").strip()
+    one = " ".join(raw.split())
+    terminal = any(name in (target_app or "").lower() for name in _TERMINALS)
+    if _CLI.match(one) or (terminal and _CLI.match(one.rstrip(".!"))):
+        return one.rstrip(".!").lower()
+    if terminal and len(one.split()) <= 6 and one.endswith(".") and not any(ch in one[:-1] for ch in ".!?"):
+        return one[:-1].lower()
+    return text
 
 
 def apply_phonetic_repairs(text: str, rules: dict[str, str]) -> str:
@@ -129,6 +153,19 @@ def parse_cleaner_json(raw_content: str, fallback_text: str) -> CleanResult:
         return CleanResult(cleaned_text=plain or fallback_text.strip(), new_terms=[], used_llm=True)
 
 
+def user_phonetic_rules(dictionary_words: list[str]) -> dict[str, str]:
+    """User dictionary entries written ``heard -> write as`` become replacement rules."""
+    rules: dict[str, str] = {}
+    for entry in dictionary_words:
+        if "->" not in entry:
+            continue
+        heard, _, written = entry.partition("->")
+        heard, written = heard.strip(), written.strip()
+        if heard and written and heard.lower() != written.lower():
+            rules[heard] = written  # later entries win over earlier ones
+    return rules
+
+
 def build_providers(settings: dict[str, str]) -> list[Provider]:
     """Cleanup providers in fallback priority: primary (Groq) -> OpenRouter -> Gemini."""
     providers: list[Provider] = []
@@ -138,6 +175,9 @@ def build_providers(settings: dict[str, str]) -> list[Provider]:
     if key or is_local:
         name = "groq" if "groq" in base_url else ("local" if is_local else "custom")
         providers.append(Provider(name, base_url, key, settings.get("llm_model", "llama-3.3-70b-versatile").strip()))
+    if key := settings.get("nvidia_api_key", "").strip():
+        model = settings.get("nvidia_model", "").strip() or NVIDIA_DEFAULT_MODEL
+        providers.append(Provider("nvidia", NVIDIA_BASE_URL, key, model))
     if key := settings.get("openrouter_api_key", "").strip():
         model = settings.get("openrouter_model", "").strip() or OPENROUTER_FREE_ROUTER
         providers.append(Provider("openrouter", OPENROUTER_BASE_URL, key, model))
@@ -211,7 +251,7 @@ class TranscriptCleaner:
             # Never block cleanup on model discovery — keep the configured model.
             pass
 
-    def _complete(self, provider: Provider, system_prompt: str, user_prompt: str, max_tokens: int) -> str:
+    def _complete(self, provider: Provider, system_prompt: str, user_prompt: str, max_tokens: int, timeout: float | None = None) -> str:
         """One chat completion; raises on HTTP 429/5xx/timeout/any error."""
         model = provider.model
         if provider.name == "groq":
@@ -233,10 +273,18 @@ class TranscriptCleaner:
         if "gpt-oss" in model:
             payload["reasoning_effort"] = "low"
         url = f"{provider.base_url}/chat/completions"
-        resp = self._client.post(url, headers=headers, json=payload)
+        resp = self._client.post(url, headers=headers, json=payload, timeout=timeout)
         if resp.status_code == 400 and "reasoning_effort" in payload:
             payload.pop("reasoning_effort")
-            resp = self._client.post(url, headers=headers, json=payload)
+            resp = self._client.post(url, headers=headers, json=payload, timeout=timeout)
+        # NVIDIA NIM retires endpoints (404/410): automatically fall back to Llama 3.3 70B.
+        if (
+            provider.name == "nvidia"
+            and resp.status_code in (404, 410)
+            and payload.get("model") != NVIDIA_FALLBACK_MODEL
+        ):
+            payload["model"] = NVIDIA_FALLBACK_MODEL
+            resp = self._client.post(url, headers=headers, json=payload, timeout=timeout)
         resp.raise_for_status()
         return str(resp.json()["choices"][0]["message"]["content"] or "")
 
@@ -251,6 +299,11 @@ class TranscriptCleaner:
         raw_text = raw_text.strip()
         if not raw_text:
             return CleanResult(cleaned_text="", new_terms=[], used_llm=False)
+
+        # User "heard -> write as" rules apply immediately, before and after the LLM.
+        user_rules = user_phonetic_rules(dictionary_words)
+        if user_rules:
+            raw_text = apply_phonetic_repairs(raw_text, user_rules)
 
         if settings.get("llm_enabled", "true").lower() != "true":
             return CleanResult(cleaned_text=raw_text, new_terms=[], used_llm=False)
@@ -298,6 +351,9 @@ class TranscriptCleaner:
                 errors.append(f"{provider.name}: returned Devanagari")
                 continue
             result.cleaned_text = apply_phonetic_repairs(result.cleaned_text, _builtin_corrections())
+            if user_rules:  # the user's own rules win over built-ins
+                result.cleaned_text = apply_phonetic_repairs(result.cleaned_text, user_rules)
+            result.cleaned_text = polish_cli(result.cleaned_text, target_app)
             if is_short_utterance(raw_text):
                 result.cleaned_text = result.cleaned_text.strip().rstrip(".")
             else:

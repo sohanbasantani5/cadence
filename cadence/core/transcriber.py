@@ -25,9 +25,9 @@ WHISPER_MODELS = ("whisper-large-v3", "whisper-large-v3-turbo")
 # Roman-Hinglish + tech vocabulary that nudges Whisper toward Latin-script
 # Hinglish and correct domain spellings. Whisper only reads ~224 prompt tokens.
 _WHISPER_BASE_HINT = (
-    "Hinglish aur English, Roman script only. Jahan tak mujhe pata hai, theek hai, "
-    "jab, aur, hum, haan, chalte hai, matlab. huggingface.co, github.com, "
-    "npm run dev, Udyam, Muse AI."
+    "Natural English and Roman Hinglish, never Devanagari: aaj main kaam nahi karunga, "
+    "theek hai, chalte hai, haan, nahi, bhai, matlab, kya, kaise. "
+    "Jahan tak mujhe pata hai. huggingface.co, github.com, npm run dev, Udyam, Muse AI."
 )
 WHISPER_PROMPT_MAX = 480
 
@@ -43,6 +43,7 @@ PHANTOM_PHRASES = (
     "amara.org",
     "mbc news",
 )
+QUIET_HALLUCINATIONS = ("mm-hmm", "mm hmm", "mhm", "uh-huh", "uh huh", "okay", "ok", "thank you")
 NO_SPEECH_MAX = 0.65  # segments above this are silence Whisper invented
 AVG_LOGPROB_MIN = -1.0  # segments below this are low-confidence guesses
 
@@ -84,6 +85,16 @@ def text_from_verbose(payload: dict) -> str:
     return " ".join(t for t in kept if t).strip()
 
 
+def whisper_language(settings: dict[str, str]) -> str | None:
+    """None omits the field so Whisper auto-detects English + Hinglish."""
+    mode = (settings.get("asr_language") or "auto").strip()
+    if mode == "en":
+        return "en"
+    if mode == "hi":
+        return "hi"
+    return None
+
+
 def build_whisper_prompt(dictionary_words: Iterable[str] = (), priority_terms: Iterable[str] = ()) -> str:
     """Compact Roman-Hinglish hint (<= 480 chars): base phrases, then the user's own words, then
     the built-in top terms, each added whole until the cap is reached."""
@@ -100,19 +111,35 @@ def build_whisper_prompt(dictionary_words: Iterable[str] = (), priority_terms: I
     return prompt.rstrip(",")
 
 
+def waveform_is_quiet(samples, sample_rate: int, threshold_dbfs: float = -42.0) -> bool:
+    """True when the loudest 20 ms of raw audio is still under the noise floor."""
+    x = np.asarray(samples, dtype=np.float32).flatten()
+    if x.size and np.max(np.abs(x)) > 1.5:  # int16
+        x = x / 32768.0
+    frame = max(1, int(sample_rate * 0.02))
+    count = x.size // frame
+    if count == 0:
+        return False
+    rms = np.sqrt(np.mean(x[: count * frame].reshape(count, frame) ** 2, axis=1) + 1e-12)
+    return 20 * np.log10(float(np.max(rms)) + 1e-12) < threshold_dbfs
+
+
+def drop_quiet_hallucination(text: str, *, quiet: bool) -> str:
+    """Drop Okay / Mm-hmm only when the clip itself has no speech energy."""
+    if not quiet:
+        return text
+    body = text.strip().lower().rstrip(".!?")
+    if body in QUIET_HALLUCINATIONS:
+        return ""
+    return strip_phantom_phrases(text, tail_only_quiet=True)
+
+
 def _clip_is_quiet(path: Path, threshold_dbfs: float = -45.0) -> bool:
     """True when the clip's loudest 20 ms frames are still quiet, i.e. mostly silence."""
     try:
         with wave.open(str(path), "rb") as wf:
             frames, rate = wf.readframes(wf.getnframes()), wf.getframerate()
-        x = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
-        frame = max(1, int(rate * 0.02))
-        count = x.size // frame
-        if count == 0:
-            return True
-        rms = np.sqrt(np.mean(x[: count * frame].reshape(count, frame) ** 2, axis=1) + 1e-12)
-        peak_db = 20 * np.log10(float(np.max(rms)) + 1e-12)
-        return peak_db < threshold_dbfs
+        return waveform_is_quiet(np.frombuffer(frames, dtype=np.int16), rate, threshold_dbfs)
     except Exception:  # noqa: BLE001 - unknown audio: never strip
         return False
 
@@ -335,12 +362,15 @@ class Transcriber:
                 model=settings.get("asr_cloud_model", WHISPER_MODELS[0]),
                 api_key=api_key,
                 prompt=prompt,
+                language=whisper_language(settings),
             )
             # Whisper sometimes echoes the prompt back on silence.
             if len(text) > 20 and text.rstrip(".") in prompt:
                 text = ""
             # Outro hallucinations: whole-transcript or tail-of-quiet-clip only.
-            text = strip_phantom_phrases(text, tail_only_quiet=_clip_is_quiet(cleaned_path or audio_path))
+            quiet = _clip_is_quiet(cleaned_path or audio_path)
+            text = strip_phantom_phrases(text, tail_only_quiet=quiet)
+            text = drop_quiet_hallucination(text, quiet=quiet)
             self.last_engine = ENGINE_GROQ
             return text
         except TranscriberError as exc:
@@ -377,11 +407,13 @@ class Transcriber:
                 normalized_path.unlink(missing_ok=True)
 
     @staticmethod
-    def _transcribe_http(audio_path: Path, *, url: str, model: str, api_key: str, prompt: str = "") -> str:
+    def _transcribe_http(audio_path: Path, *, url: str, model: str, api_key: str, prompt: str = "", language: str | None = None) -> str:
         headers: dict[str, str] = {}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         data = {"model": model, "response_format": "verbose_json", "temperature": 0.0}
+        if language:
+            data["language"] = language
         if prompt:
             data["prompt"] = prompt[:WHISPER_PROMPT_MAX]
         try:

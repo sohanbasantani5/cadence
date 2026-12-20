@@ -55,26 +55,33 @@ class TestColours(unittest.TestCase):
         button.render(img)
         return img
 
-    def test_hover_and_press_tints_are_never_black(self):
+    def test_v3_solid_chip_colours_are_never_black(self):
+        # v3: bold circular chips with solid fills (not translucent tints).
         pill = FloatingPill()
-        for btn, tone in ((pill._cancel_btn, THEME.recording), (pill._finish_btn, THEME.success)):
-            for hover, pressed in ((True, False), (True, True)):
-                btn._hover, btn._pressed = hover, pressed
-                tint = btn.tint_color()
-                self.assertTrue(tint.isValid())
-                self.assertLess(tint.alpha(), 128)
-                self.assertEqual(tint.rgb() & 0xFFFFFF, qcolor(tone).rgb() & 0xFFFFFF)
-                px = self._render(btn).pixelColor(4, btn.height() // 2)  # inside the circle, off the icon
-                self.assertGreater(px.lightness(), 60, f"hover fill is dark: {px.name()}")
-            btn._hover = btn._pressed = False
-            self.assertIsNone(btn.tint_color())
-        pill.close()
+        self.addCleanup(pill.close)
+        cancel, confirm = pill._cancel_btn, pill._finish_btn
+        for hover, pressed in ((False, False), (True, False), (True, True)):
+            cancel._hover, cancel._pressed = hover, pressed
+            confirm._hover, confirm._pressed = hover, pressed
+            for btn in (cancel, confirm):
+                chip = btn.chip_color()
+                self.assertTrue(chip.isValid())
+                self.assertEqual(chip.alpha(), 255)  # solid chip
+                self.assertGreater(chip.lightness(), 0, f"chip is black: {chip.name()}")
+                self.assertTrue(btn.glyph_color().isValid())
+            px = self._render(cancel).pixelColor(4, cancel.height() // 2)
+            self.assertGreater(px.lightness(), 15, f"cancel chip is black: {px.name()}")
+        cancel._hover = cancel._pressed = False
+        confirm._hover = confirm._pressed = False
+        self.assertEqual(cancel.chip_color(), QColor("#38332E"))
+        self.assertEqual(confirm.chip_color(), QColor("#FAF8F5"))
 
     def test_icons_keep_semantic_colour_and_hit_area(self):
         parent = FloatingPill()
         self.addCleanup(parent.close)
         b = _PillIconButton(IconName.CLOSE, parent)
-        self.assertGreaterEqual(b.width(), 28)
+        self.assertEqual((b.width(), b.height()), (_PillIconButton.SIZE, _PillIconButton.SIZE))
+        self.assertEqual(_PillIconButton.SIZE, 22)  # compact chip
         self.assertEqual(b._tone(), THEME.recording)
 
 

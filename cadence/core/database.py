@@ -57,6 +57,15 @@ def starter_corrections() -> dict[str, str]:
     return dict(_starter_data().get("phonetic_corrections", {}))
 
 
+def load_starter_dictionary() -> dict:
+    """Built-in brain still loaded for cleaner + Whisper hints. Not shown in the Dictionary UI."""
+    return _starter_data()
+
+
+# Shown only when a brand-new database has zero dictionary rows. Never personal names.
+GENERIC_STARTER_WORDS = ("Cadence", "GitHub", "Figma", "WhatsApp", "Google Meet", "YouTube")
+
+
 @dataclass
 class TranscriptionEntry:
     id: int
@@ -87,6 +96,19 @@ class DictionaryWord:
     category: str  # manual | auto
     usage_count: int
     created_at: float
+
+
+@dataclass
+class MeetingEntry:
+    id: int
+    title: str
+    started_at: float
+    ended_at: float
+    duration_sec: int
+    status: str  # recording | paused | processing | completed | failed
+    overview: str
+    transcript: str
+    folder: str
 
 
 @dataclass
@@ -162,6 +184,21 @@ class Database:
                     day_streak INTEGER NOT NULL DEFAULT 0,
                     last_dictation_date TEXT NOT NULL DEFAULT ''
                 );
+
+                CREATE TABLE IF NOT EXISTS meetings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL DEFAULT '',
+                    started_at REAL NOT NULL,
+                    ended_at REAL NOT NULL DEFAULT 0,
+                    duration_sec INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'recording',
+                    overview TEXT NOT NULL DEFAULT '',
+                    transcript TEXT NOT NULL DEFAULT '',
+                    folder TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_meetings_started_at
+                    ON meetings(started_at DESC);
                 """
             )
             # Initialize lifetime_stats row if not exists
@@ -204,11 +241,14 @@ class Database:
                     "UPDATE settings SET value = 'auto' WHERE key = 'asr_provider' AND value IN ('parakeet_onnx', 'cloud_openai')"
                 )
                 conn.execute("INSERT INTO settings (key, value) VALUES ('asr_auto_v1', 'true')")
-            for word in ("Sohan Basantani", "Sohan", "Claude Code", "Codex"):
-                conn.execute(
-                    "INSERT OR IGNORE INTO dictionary (word, category, created_at) VALUES (?, 'manual', ?)",
-                    (word, time.time()),
-                )
+            dict_count = conn.execute("SELECT COUNT(*) AS n FROM dictionary").fetchone()["n"]
+            if dict_count == 0:
+                now = time.time()
+                for word in GENERIC_STARTER_WORDS:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO dictionary (word, category, created_at) VALUES (?, 'manual', ?)",
+                        (word, now),
+                    )
 
     # ------------------------------------------------------------------
     # Settings
@@ -628,6 +668,12 @@ class Database:
         the cleaner/ASR hints (which read ``list_dictionary``) see the new word.
         """
         cleaned = " ".join((new_word or "").strip().split())
+        if "->" in cleaned:
+            heard, _, written = cleaned.partition("->")
+            heard, written = " ".join(heard.split()), " ".join(written.split())
+            if len(heard) < 2 or len(written) < 2:
+                return "Use 'heard -> write as' with both sides filled."
+            cleaned = f"{heard} -> {written}"
         if not cleaned or len(cleaned) < 2:
             return "Word must be at least 2 characters."
         with self._lock, self._connect() as conn:
@@ -657,6 +703,73 @@ class Database:
     def promote_dictionary_word(self, word_id: int) -> None:
         with self._lock, self._connect() as conn:
             conn.execute("UPDATE dictionary SET category = 'manual' WHERE id = ?", (word_id,))
+
+    # ------------------------------------------------------------------
+    # Meetings (100% local: rows here, WAV chunks under meetings/<id>/)
+    # ------------------------------------------------------------------
+    def create_meeting(self, title: str = "", *, folder: str = "", started_at: float | None = None) -> int:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO meetings (title, started_at, status, folder) VALUES (?, ?, 'recording', ?)",
+                (title.strip(), started_at or time.time(), folder),
+            )
+            return int(cur.lastrowid)
+
+    def update_meeting(
+        self,
+        meeting_id: int,
+        *,
+        title: str | None = None,
+        status: str | None = None,
+        ended_at: float | None = None,
+        duration_sec: int | None = None,
+        overview: str | None = None,
+        transcript: str | None = None,
+        folder: str | None = None,
+    ) -> None:
+        sets: list[str] = []
+        params: list[object] = []
+        for col, val in (
+            ("title", title), ("status", status), ("ended_at", ended_at),
+            ("duration_sec", duration_sec), ("overview", overview),
+            ("transcript", transcript), ("folder", folder),
+        ):
+            if val is not None:
+                sets.append(f"{col} = ?")
+                params.append(val)
+        if not sets:
+            return
+        params.append(int(meeting_id))
+        with self._lock, self._connect() as conn:
+            conn.execute(f"UPDATE meetings SET {', '.join(sets)} WHERE id = ?", tuple(params))
+
+    def list_meetings(self, search: str = "", limit: int = 100) -> list[MeetingEntry]:
+        where = " WHERE title LIKE ? COLLATE NOCASE" if search.strip() else ""
+        params: tuple = (f"%{search.strip()}%",) if search.strip() else ()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM meetings{where} ORDER BY started_at DESC LIMIT ?",
+                (*params, int(limit)),
+            ).fetchall()
+            return [self._row_to_meeting(r) for r in rows]
+
+    def get_meeting(self, meeting_id: int) -> MeetingEntry | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM meetings WHERE id = ?", (int(meeting_id),)).fetchone()
+            return self._row_to_meeting(row) if row else None
+
+    def delete_meeting(self, meeting_id: int) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM meetings WHERE id = ?", (int(meeting_id),))
+
+    @staticmethod
+    def _row_to_meeting(row: sqlite3.Row) -> MeetingEntry:
+        return MeetingEntry(
+            id=int(row["id"]), title=str(row["title"]), started_at=float(row["started_at"]),
+            ended_at=float(row["ended_at"]), duration_sec=int(row["duration_sec"]),
+            status=str(row["status"]), overview=str(row["overview"]),
+            transcript=str(row["transcript"]), folder=str(row["folder"]),
+        )
 
     @staticmethod
     def _row_to_entry(row: sqlite3.Row) -> TranscriptionEntry:

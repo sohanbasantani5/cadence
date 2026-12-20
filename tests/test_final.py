@@ -313,6 +313,9 @@ class TestControlAudit(unittest.TestCase):
                 "ModelActionBtn", "ModelDeleteBtn", "ModelDownloadBtn",
                 "FeedActionBtn", "DictActionBtn", "ThemeBtn", "Browse",
                 "Cancel", "Import",
+                # Meetings transport/dialog controls: Start opens real audio streams,
+                # Export opens a modal file dialog, Delete removes data.
+                "Start", "Pause", "Stop", "Export Markdown", "Delete",
             }
             patches = [
                 patch.object(window, "_download_model"),

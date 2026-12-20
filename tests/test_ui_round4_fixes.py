@@ -77,7 +77,7 @@ class TestCenteredLayout(unittest.TestCase):
             self.assertGreaterEqual(window._home_left_column.width(), 720)
             self.assertEqual(window._home_stats_column.width(), 230)
             self.assertGreaterEqual(window._home_layout.contentsMargins().left(), 36)
-            window._switch_page(2)
+            window._switch_page(3)  # Models (Home, Meetings, Dictionary precede it)
             _pump()
             cards = [w for w in window._page_models.findChildren(type(window._page_models)) if w.objectName() == "ModelCard"]
             self.assertTrue(cards)
@@ -154,7 +154,7 @@ class TestScrollbars(unittest.TestCase):
             window.refresh_dictionary()
             window.resize(1200, 700)
             window.show()
-            window._switch_page(1)
+            window._switch_page(2)  # Dictionary (Meetings occupies index 1)
             _pump()
             dialog = SettingsDialog(window.db, window)
             for area in [window, dialog]:

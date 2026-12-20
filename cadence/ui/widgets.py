@@ -29,6 +29,7 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QCursor,
+    QPalette,
 )
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -38,6 +39,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMenu,
+    QProgressBar,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -52,6 +54,66 @@ from PySide6.QtWidgets import (
 from cadence.config import THEME, ThemeMode
 
 import html as _html
+
+
+class RecoverIndicator(QProgressBar):
+    """Flat 4px recovery bar: solid themed track + solid indigo chunk, fully self-painted.
+
+    Subclasses QProgressBar for API compatibility, but paints every pixel itself
+    (track first, then chunk) so the native style can never leave uninitialised
+    black stripes or a shimmer behind, on paint or while scrolling.
+    """
+
+    HEIGHT = 4
+    CHUNK_FRACTION = 0.28
+    INDIGO = "#6366F1"
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("RecoverBar")
+        self.setRange(0, 0)  # indeterminate
+        self.setTextVisible(False)
+        self.setFixedHeight(self.HEIGHT)
+        from PySide6.QtWidgets import QSizePolicy as _SP
+
+        self.setSizePolicy(_SP.Policy.Expanding, _SP.Policy.Fixed)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+        # Explicit background so no uninitialised pixels can ever show as black.
+        self.setAutoFillBackground(True)
+        pal = self.palette()
+        pal.setColor(QPalette.ColorRole.Window, QColor(self.track_color()))
+        pal.setColor(QPalette.ColorRole.Base, QColor(self.track_color()))
+        self.setPalette(pal)
+        self._phase = 0.5  # start centred so the chunk is visible on the very first paint
+        self._timer = QTimer(self)
+        self._timer.setInterval(40)
+        self._timer.timeout.connect(self._advance)
+        self._timer.start()
+
+    @staticmethod
+    def track_color() -> str:
+        return "#3A332E" if THEME.mode == ThemeMode.WARM_ESPRESSO else "#E8E3DC"
+
+    def _advance(self) -> None:
+        self._phase = (self._phase + 0.025) % 1.0
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
+        del event
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(0.0, 0.0, float(self.width()), float(self.height()))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(self.track_color()))
+        p.drawRoundedRect(rect, 2.0, 2.0)
+        chunk_w = max(20.0, rect.width() * self.CHUNK_FRACTION)
+        span = rect.width() + chunk_w
+        x = -chunk_w + self._phase * span
+        chunk = QRectF(x, 0.0, chunk_w, rect.height()).intersected(rect)
+        if not chunk.isEmpty():
+            p.setBrush(QColor(self.INDIGO))
+            p.drawRoundedRect(chunk, 2.0, 2.0)
+        p.end()
 
 
 def highlight_matches(text: str, query: str) -> tuple[str, int]:
@@ -502,10 +564,31 @@ class HomeFeedCard(QFrame):
                 body.setTextFormat(Qt.TextFormat.RichText)
                 body.setText(highlight_matches(entry.display_text, highlight_query)[0])
         else:
-            fallback = entry.error_message or "Audio saved locally. Click ⋯ → Retry Transcription to recover."
-            body = QLabel(fallback)
-            body.setWordWrap(True)
-            body.setObjectName("FeedBodyRaw")
+            if entry.status == "processing":
+                body = QWidget()
+                body_layout = QVBoxLayout(body)
+                body_layout.setContentsMargins(0, 0, 0, 0)
+                body_layout.setSpacing(6)
+                recovering = QLabel("Recovering transcription...")
+                recovering.setObjectName("FeedRecoverLabel")
+                body_layout.addWidget(recovering)
+                self._recover_indicator = RecoverIndicator()
+                body_layout.addWidget(self._recover_indicator)
+            elif entry.status in ("cancelled", "failed"):
+                body = QLabel(
+                    'This transcription was dismissed. '
+                    '<a href="recover" style="color:#6366F1; text-decoration:underline;">Recover</a>'
+                )
+                body.setObjectName("FeedRecover")
+                body.setTextFormat(Qt.TextFormat.RichText)
+                body.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse)
+                body.setOpenExternalLinks(False)
+                body.linkActivated.connect(lambda _href, eid=entry.id: on_retry(eid))
+            else:
+                fallback = entry.error_message or "Audio saved locally. Click ⋯ → Retry Transcription to recover."
+                body = QLabel(fallback)
+                body.setWordWrap(True)
+                body.setObjectName("FeedBodyRaw")
         center_layout.addWidget(body)
         self._body = body
 
@@ -1194,11 +1277,28 @@ class TranscriptionCard(QFrame):
             body.setStyleSheet(f"font-size: 13.5px; line-height: 1.45; color: {THEME.text_primary};")
             layout.addWidget(body)
         else:
-            fallback_msg = entry.error_message or "Audio saved locally. Click ⋯ → Retry Transcription to recover."
-            body = QLabel(fallback_msg)
-            body.setWordWrap(True)
-            body.setStyleSheet(f"font-size: 12.5px; color: {THEME.text_secondary}; font-style: italic;")
-            layout.addWidget(body)
+            if entry.status == "processing":
+                recovering = QLabel("Recovering transcription...")
+                recovering.setObjectName("FeedRecoverLabel")
+                layout.addWidget(recovering)
+                layout.addWidget(RecoverIndicator())
+            elif entry.status in ("cancelled", "failed"):
+                body = QLabel(
+                    'This transcription was dismissed. '
+                    '<a href="recover" style="color:#6366F1; text-decoration:underline;">Recover</a>'
+                )
+                body.setTextFormat(Qt.TextFormat.RichText)
+                body.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse)
+                body.setOpenExternalLinks(False)
+                body.linkActivated.connect(lambda _href, eid=entry.id: on_retry(eid))
+                body.setStyleSheet("font-size: 12.5px; color: #57534E;")
+                layout.addWidget(body)
+            else:
+                fallback_msg = entry.error_message or "Audio saved locally. Click ⋯ → Retry Transcription to recover."
+                body = QLabel(fallback_msg)
+                body.setWordWrap(True)
+                body.setStyleSheet(f"font-size: 12.5px; color: {THEME.text_secondary}; font-style: italic;")
+                layout.addWidget(body)
 
         if entry.error_message and entry.display_text:
             note = QLabel(entry.error_message)

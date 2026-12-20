@@ -14,6 +14,36 @@ def tooltip_colors(theme_mode: ThemeMode) -> tuple[str, str]:
     return "#1C1917", "#FAF8F5"
 
 
+def meeting_viewer_colors(theme_mode: ThemeMode | None = None) -> tuple[str, str, str]:
+    """(background, text, border) for the Meetings overview and transcript viewers."""
+    mode = THEME._mode if theme_mode is None else theme_mode
+    if mode == ThemeMode.WARM_ESPRESSO:
+        return "#231F1C", "#F5F0E8", "#3A332E"
+    return "#FFFFFF", "#1C1917", "#E5DFD5"
+
+
+def style_meeting_viewer(widget, theme_mode: ThemeMode | None = None) -> None:
+    """Force viewer colors onto the widget and its viewport. Qt ignores QSS text color here."""
+    from PySide6.QtGui import QColor, QPalette
+
+    bg, fg, border = meeting_viewer_colors(theme_mode)
+    family = ui_font_family()
+    widget.setStyleSheet(
+        f"background-color: {bg}; color: {fg}; border: 1px solid {border};"
+        f"border-radius: 10px; padding: 16px; font-family: \"{family}\"; font-size: 10.5pt;"
+        f"selection-background-color: #C4A882; selection-color: {fg};"
+    )
+    palette = widget.palette()
+    for role in (QPalette.ColorRole.Base, QPalette.ColorRole.Window):
+        palette.setColor(role, QColor(bg))
+    palette.setColor(QPalette.ColorRole.Text, QColor(fg))
+    palette.setColor(QPalette.ColorRole.WindowText, QColor(fg))
+    widget.setPalette(palette)
+    viewport = widget.viewport()
+    viewport.setAutoFillBackground(True)
+    viewport.setPalette(palette)
+
+
 def apply_tooltip_palette(theme_mode: ThemeMode) -> None:
     """Set the application ToolTip palette too, so a tooltip is readable even if QSS is skipped."""
     from PySide6.QtGui import QColor, QPalette
@@ -276,6 +306,18 @@ def build_stylesheet(theme_mode: ThemeMode = ThemeMode.WARM_CREAM) -> str:
 
     QLineEdit#HomeSearch:focus, QLineEdit#DictionarySearch:focus, QLineEdit#DictionaryAddInput:focus {{
         border: 1px solid {t.accent};
+    }}
+
+    QPlainTextEdit#MeetingTranscript, QTextEdit#MeetingOverview {{
+        background-color: {meeting_viewer_colors(theme_mode)[0]};
+        color: {meeting_viewer_colors(theme_mode)[1]};
+        border: 1px solid {meeting_viewer_colors(theme_mode)[2]};
+        border-radius: 10px;
+        padding: 16px;
+        font-family: {t.font_ui};
+        font-size: 10.5pt;
+        selection-background-color: #C4A882;
+        selection-color: {meeting_viewer_colors(theme_mode)[1]};
     }}
 
     QLineEdit, QComboBox, QSpinBox {{
@@ -736,6 +778,11 @@ def build_stylesheet(theme_mode: ThemeMode = ThemeMode.WARM_CREAM) -> str:
     }}
 
     /* Home feed row */
+    QLabel#FeedRecoverLabel {{
+        font-size: 12px;
+        color: {t.text_muted};
+    }}
+
     QFrame#FeedDivider {{
         background-color: {t.border};
         border: none;

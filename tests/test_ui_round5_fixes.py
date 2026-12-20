@@ -62,7 +62,7 @@ class TestDynamicLayoutWidths(unittest.TestCase):
             self.assertEqual(margins.left(), margins.right())
             self.assertGreater(margins.left(), 36)  # wide screen: generous symmetric whitespace
 
-            window._switch_page(2)
+            window._switch_page(3)  # Models (Home, Meetings, Dictionary precede it)
             _pump()
             cards = [w for w in window.findChildren(type(window._page_models)) if w.objectName() == "ModelCard"]
             self.assertTrue(cards)

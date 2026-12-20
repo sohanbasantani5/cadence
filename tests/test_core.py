@@ -50,6 +50,8 @@ class TestCadenceCore(unittest.TestCase):
     def test_auto_learning_dictionary_deduplicates_and_promotes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db = Database(Path(tmp) / "dict.db")
+            db.add_dictionary_word("Sohan Basantani")
+            db.add_dictionary_word("Claude Code")
             added = db.add_auto_learned_words(["Claude Code", "New Product", "sohan basantani"])
             self.assertEqual(added, ["New Product"])
 

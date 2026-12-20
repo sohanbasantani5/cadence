@@ -22,7 +22,9 @@ from cadence.core.transcriber import (
     TranscriberError,
     active_engine_label,
     build_whisper_prompt,
+    drop_quiet_hallucination,
     effective_asr_provider,
+    waveform_is_quiet,
 )
 from cadence.core.sounds import play_start_listening, play_done_pasted, play_cancel_error
 
@@ -88,6 +90,7 @@ class CadenceController:
         self._on_sound_cues_changed = on_sound_cues_changed
         self._on_engine_ready = on_engine_ready
         self._on_toast = on_toast
+        self._mic_fallback_told = False
         self._on_word_suggestions = on_word_suggestions
         self._on_preview_text = on_preview_text
         self._on_engine_changed = on_engine_changed
@@ -332,7 +335,10 @@ class CadenceController:
             if self._sound_cues_enabled:
                 play_cancel_error()
             return
-        if self.recorder.used_fallback:
+        if self.recorder.used_fallback and not self._mic_fallback_told:
+            self._mic_fallback_told = True
+            self.db.set_setting("audio_device_index", "")
+            self.db.set_setting("audio_device_name", "System Default (Auto-Follow)")
             self.on_pill_state("recording", label, "Chosen mic not found · using default")
             if self._on_toast is not None:
                 try:
@@ -349,7 +355,7 @@ class CadenceController:
         result = self.recorder.stop_and_save()
         self._focus_ready.wait(0.5)
         if result is not None:
-            self.db.create_transcription(
+            self._undo_entry_id = self.db.create_transcription(
                 audio_path=str(result.audio_path),
                 duration_ms=result.duration_ms,
                 target_app=self._active_target_app,
@@ -358,7 +364,9 @@ class CadenceController:
                 error_message="Cancelled via Escape — click Retry to recover transcription.",
             )
             self.on_history_changed()
-        self.on_pill_state("notice", "Cancelled", "Saved to Recent for Retry")
+        else:
+            self._undo_entry_id = None
+        self.on_pill_state("cancelled", "Transcript cancelled", "")
         if self._sound_cues_enabled:
             play_cancel_error()
 
@@ -385,20 +393,33 @@ class CadenceController:
             daemon=True,
         ).start()
 
-    def retry_transcription(self, entry_id: int) -> None:
-        """Re-run Parakeet v3 + LLM cleanup on an existing saved recording (3-dot Retry)."""
-        entry = self.db.get_transcription(entry_id)
-        if not entry or not entry.audio_path:
+    def undo_cancel(self) -> None:
+        entry_id = getattr(self, "_undo_entry_id", None)
+        self._undo_entry_id = None
+        if not entry_id:
+            self._toast_recovery_failed()
             return
-        audio_path = Path(entry.audio_path)
+        self.retry_transcription(entry_id, paste=True)
+
+    def retry_transcription(self, entry_id: int, *, paste: bool = False) -> None:
+        """Re-run transcription on a saved cancelled or failed recording."""
+        entry = self.db.get_transcription(entry_id)
+        audio_path = Path(entry.audio_path) if entry and entry.audio_path else None
+        if audio_path is None or not audio_path.is_file() or audio_path.stat().st_size <= 44:
+            self._toast_recovery_failed()
+            return
         self.db.update_transcription(entry_id, status="processing", error_message="")
         self.on_history_changed()
         self.on_pill_state("processing", "Retrying", "Recovering audio")
         threading.Thread(
             target=self._run_pipeline,
-            args=(entry_id, audio_path, None, False),
+            args=(entry_id, audio_path, None, paste),
             daemon=True,
         ).start()
+
+    def _toast_recovery_failed(self) -> None:
+        if self._on_toast:
+            self._on_toast("Recovery couldn't be completed. Please start a new transcription.")
 
     @staticmethod
     def _log_timing(asr_ms: float, llm_ms: float, total_start: float) -> None:
@@ -650,8 +671,9 @@ class CadenceController:
                     commit_at += cut
                     window = audio[commit_at:]
                 live = ""
-                if window.size >= rate * 0.4:
+                if window.size >= rate * 0.4 and not waveform_is_quiet(window, rate):
                     live = self.transcriber.transcribe_samples(window.astype(np.float32) / 32768.0, rate, settings)
+                    live = drop_quiet_hallucination(live, quiet=waveform_is_quiet(window, rate))
             except Exception as exc:  # noqa: BLE001 - preview is best effort
                 _LOG.warning("live preview pass failed: %s", exc)
                 continue

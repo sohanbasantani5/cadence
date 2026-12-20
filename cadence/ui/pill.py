@@ -15,6 +15,7 @@ from PySide6.QtCore import (
     QVariantAnimation,
     QEasingCurve,
     QPoint,
+    QPointF,
     Signal,
 )
 from PySide6.QtGui import (
@@ -102,11 +103,19 @@ class FloatingPill(QWidget):
 
     cancel_clicked = Signal()
     finish_clicked = Signal()
+    undo_clicked = Signal()
     position_dragged = Signal(object)  # (x, y) offset from the screen's top-left, saved by the app
     edge_selected = Signal(str)  # "bottom" | "top" | "left" | "right" for the Settings selector
 
-    PILL_W = 248
-    PILL_H = 42
+    PILL_W = 126
+    PILL_H = 32
+    PILL_RADIUS = 16
+    PROC_W = 96
+    PROC_H = 32
+    ESPRESSO = "#141210"  # matte dark capsule surface (pops on light and dark windows)
+    BAR_W = 2.0
+    BAR_GAP = 3.0
+    WAVE_BARS = 11
     PREVIEW_W = 340
     PREVIEW_LINES_MIN = 2  # compact default: two lines
     PREVIEW_LINES_MAX = 3  # hard cap: three lines, then the text scrolls instead of growing
@@ -142,6 +151,8 @@ class FloatingPill(QWidget):
         self._smoothed_levels: list[float] = [0.08] * 16
         self._level_peak = 0.35  # adaptive gain reference (decays slowly)
         self._pulse_phase = 0
+        self._spin_frame = 0
+        self._spin_acc = 0
         self._pill_mode = "dynamic"  # "dynamic" (wave only) or "live_preview"
         self._preview_text = ""
         self._preview_hint = False
@@ -180,14 +191,24 @@ class FloatingPill(QWidget):
         self._finish_btn = _PillIconButton(IconName.CHECK, self, tooltip="Finish & transcribe")
         self._finish_btn.clicked.connect(self.finish_clicked.emit)
         self._finish_btn.hide()
+        self._undo_btn = QPushButton("Undo", self)
+        self._undo_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self._undo_btn.setFixedHeight(22)
+        self._undo_btn.setStyleSheet(
+            "QPushButton { background:#FAF8F5; color:#141210; border:none; border-radius:8px; font-weight:600; padding:0 8px; }"
+        )
+        self._undo_btn.hide()
+        self._undo_btn.clicked.connect(self.undo_clicked.emit)
+        self._cancel_deadline = 0.0
         # Decorative children must never swallow middle-capsule mouse events:
-        # only the ✕/✓ buttons are interactive; everything else is transparent
-        # to the mouse so press/move/release always reach the drag handler.
+        # only the ✕/✓/Undo controls are interactive.
         for child in self.findChildren(QWidget):
-            if child not in (self._cancel_btn, self._finish_btn):
+            if child not in (self._cancel_btn, self._finish_btn, self._undo_btn):
                 child.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self._cancel_btn.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
-        self._finish_btn.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+        for btn in (self._cancel_btn, self._finish_btn):
+            btn.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+            btn.raise_()
+        self._undo_btn.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setMouseTracking(True)
 
     # ---- mode + preview ------------------------------------------------
@@ -269,12 +290,26 @@ class FloatingPill(QWidget):
         return getattr(self, "_docked_edge", None) == "top"
 
     def _pill_rect(self) -> QRectF:
-        """The capsule itself. Live Preview normally sits above it; docked top, below it."""
+        """The capsule itself, centered in the widget so a size change does not shift it."""
         if self._preview_active():
             x = (self.width() - self.PILL_W) / 2.0
             y = 0.0 if self._preview_below() else float(self.height() - self.PILL_H)
             return QRectF(x, y, self.PILL_W, self.PILL_H)
-        return QRectF(0, 0, self.width(), self.height())
+        w, h = self._capsule_size()
+        return QRectF((self.width() - w) / 2.0, (self.height() - h) / 2.0, w, h)
+
+    def _capsule_size(self) -> tuple[int, int]:
+        if self._state == "processing":
+            return self.PROC_W, self.PROC_H
+        if self._state == "cancelled":
+            return 248, 36
+        if self._state == "recording":
+            return self.PILL_W, self.PILL_H
+        return self._status_width, self._status_height
+
+    def capsule_center_x(self) -> float:
+        """Screen X of the drawn capsule center."""
+        return self.x() + self._pill_rect().center().x()
 
     def _preview_rect(self) -> QRectF:
         y = float(self.PILL_H + self.PREVIEW_GAP) if self._preview_below() else 0.0
@@ -371,7 +406,7 @@ class FloatingPill(QWidget):
         if not pill.contains(pos):
             return False
         for btn in (self._cancel_btn, self._finish_btn):
-            if btn.isVisible() and btn.geometry().adjusted(-4, -4, 4, 4).contains(pos):
+            if btn.isVisible() and self._chip_target(btn).contains(QPointF(pos)):
                 return False
         return True
 
@@ -395,6 +430,20 @@ class FloatingPill(QWidget):
         self.edge_selected.emit(edge)
 
     def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            chip = self.chip_at(event.position())
+            if chip == "cancel":
+                self.cancel_clicked.emit()
+                event.accept()
+                return
+            if chip == "finish":
+                self.finish_clicked.emit()
+                event.accept()
+                return
+            if self._state == "cancelled" and self._undo_btn.geometry().contains(event.position().toPoint()):
+                self.undo_clicked.emit()
+                event.accept()
+                return
         if event.button() == Qt.MouseButton.LeftButton and self._drag_zone(event.position().toPoint()):
             self._motion.stop()  # grabbing the capsule cancels any enter-slide
             self.setWindowOpacity(1.0)
@@ -459,13 +508,22 @@ class FloatingPill(QWidget):
         self.move(self._target_pos())
 
     def _apply_geometry(self, animate: bool) -> None:
-        if self._state == "recording":
+        cap_w, cap_h = self._capsule_size()
+        if self._state == "recording" and self._pill_mode == "live_preview":
             size = self._recording_size()
+        elif self._state in ("recording", "processing", "cancelled"):
+            size = (max(self.PILL_W, self.PROC_W, 248), max(self.PILL_H, self.PROC_H, 36))
         else:
-            size = (self._status_width, self._status_height)
+            size = (cap_w, cap_h)
+        keep = self.isVisible() and self.width() > 0 and not animate
+        cx = self.x() + self.width() / 2.0 if keep else None
+        top = self.y() if keep else None
         self.setFixedSize(*size)
         self._update_mask()
-        if not animate:
+        if cx is not None:
+            self._slide_anim.stop()
+            self.move(int(round(cx - size[0] / 2.0)), int(top))
+        elif not animate:
             self._slide_anim.stop()
             self.position_bottom_center()
         self._place_buttons()
@@ -475,6 +533,8 @@ class FloatingPill(QWidget):
         if self._preview_active():
             region = QRegion(self._preview_rect().toRect()) | QRegion(self._pill_rect().toRect())
             self.setMask(region)
+        elif self._state in ("recording", "processing", "cancelled"):
+            self.setMask(QRegion(self._pill_rect().toRect()))
         else:
             self.clearMask()
 
@@ -482,8 +542,25 @@ class FloatingPill(QWidget):
         pill = self._pill_rect()
         size = self._cancel_btn.width()
         y = int(pill.center().y() - size / 2)
-        self._cancel_btn.move(int(pill.left() + 8), y)
-        self._finish_btn.move(int(pill.right() - 8 - size), y)
+        self._cancel_btn.move(int(pill.left() + 5), y)
+        self._finish_btn.move(int(pill.right() - 5 - size), y)
+        self._undo_btn.move(int(pill.right() - 8 - self._undo_btn.sizeHint().width()), int(pill.center().y() - 11))
+        self._undo_btn.setVisible(self._state == "cancelled")
+
+    def _chip_target(self, btn) -> QRectF:
+        """28px hit box around a 22px chip."""
+        c = btn.geometry().center()
+        return QRectF(c.x() - 14, c.y() - 14, 28, 28)
+
+    def chip_at(self, pos) -> str | None:
+        point = pos if isinstance(pos, QPointF) else QPointF(pos)
+        if self._state != "recording":
+            return None
+        if self._cancel_btn.isVisible() and self._chip_target(self._cancel_btn).contains(point):
+            return "cancel"
+        if self._finish_btn.isVisible() and self._chip_target(self._finish_btn).contains(point):
+            return "finish"
+        return None
 
     # ---- state machine ---------------------------------------------------
 
@@ -516,14 +593,25 @@ class FloatingPill(QWidget):
             self._anim_timer.start()
             self._cancel_btn.show()
             self._finish_btn.show()
+            self._undo_btn.hide()
         elif state == "processing":
             self._anim_timer.start()
             self._cancel_btn.hide()
             self._finish_btn.hide()
+            self._undo_btn.hide()
+        elif state == "cancelled":
+            import time as _time
+            self._cancel_deadline = _time.monotonic() + 5.0
+            self._anim_timer.start()
+            self._cancel_btn.hide()
+            self._finish_btn.hide()
+            self._undo_btn.show()
+            self._undo_btn.raise_()
         else:  # done, notice, error
             self._anim_timer.stop()
             self._cancel_btn.hide()
             self._finish_btn.hide()
+            self._undo_btn.hide()
             self._hide_timer.start(2400 if state == "done" else 3400)
 
         self._apply_geometry(animate=not was_shown)
@@ -632,8 +720,30 @@ class FloatingPill(QWidget):
         level = self._smoothed_levels[index] / self._level_peak
         return float(min(1.0, max(0.08, level)))
 
+    def wave_bar_level(self, bar: int) -> float:
+        """Level for rendered bar ``bar`` (0..10): averages its share of the 16 meter bands
+        and applies a spring envelope — tallest in the centre, tapering to the edges."""
+        import math
+
+        n = self.WAVE_BARS
+        lo = int(bar * 16 / n)
+        hi = max(lo + 1, int((bar + 1) * 16 / n))
+        raw = sum(self.display_level(i) for i in range(lo, min(hi, 16))) / max(1, min(hi, 16) - lo)
+        envelope = 0.55 + 0.45 * math.sin(math.pi * (bar + 0.5) / n)
+        return float(min(1.0, raw * envelope))
+
     def _tick_animation(self) -> None:
         self._pulse_phase = (self._pulse_phase + 1) % 96
+        if self._state == "processing":
+            self._spin_acc += 16
+            if self._spin_acc >= 90:
+                self._spin_acc -= 90
+                self._spin_frame = (self._spin_frame + 1) % 8
+        if self._state == "cancelled" and self._cancel_deadline:
+            import time as _time
+            if _time.monotonic() >= self._cancel_deadline:
+                self.set_state("hidden")
+                return
         self.update()
 
     # ---- mouse -------------------------------------------------------------
@@ -648,8 +758,11 @@ class FloatingPill(QWidget):
     # ---- painting --------------------------------------------------------------
 
     def _border_color(self) -> QColor:
+        if self._state == "recording":
+            return QColor(255, 255, 255, 36)
+        if self._state in ("recording", "processing", "cancelled"):
+            return QColor(255, 255, 255, 36)
         return {
-            "recording": qcolor(THEME.warning),
             "done": qcolor(THEME.success),
             "error": qcolor(THEME.recording),
             "notice": qcolor(THEME.warning),
@@ -665,52 +778,82 @@ class FloatingPill(QWidget):
             self._paint_preview_card(p)
 
         pill = self._pill_rect().adjusted(1.0, 1.0, -1.0, -1.0)
-        radius = pill.height() / 2.0
+        radius = float(self.PILL_RADIUS) if self._state in ("recording", "processing", "cancelled") else pill.height() / 2.0
         path = QPainterPath()
         path.addRoundedRect(pill, radius, radius)
-        p.fillPath(path, qcolor(THEME.surface))
-        p.setPen(QPen(self._border_color(), 1.2))
+        fill = QColor(self.ESPRESSO) if self._state in ("recording", "processing", "cancelled") else qcolor(THEME.surface)
+        p.fillPath(path, fill)
+        p.setPen(QPen(self._border_color(), 1.0 if self._state in ("recording", "processing") else 1.2))
         p.drawPath(path)
 
         if self._state == "recording":
             self._paint_wave(p, pill)
         elif self._state == "processing":
             self._paint_processing(p, pill)
+        elif self._state == "cancelled":
+            self._paint_cancelled(p, pill)
         else:
             self._paint_status(p, pill)
         p.end()
 
     def _paint_wave(self, p: QPainter, pill: QRectF) -> None:
-        left = pill.left() + 44
-        width = pill.width() - 88
+        """11 thin rounded bars (2px wide, 3px gap), warm white with gold peaks."""
         cy = pill.center().y()
-        bar_w = max(2.0, width / 24)
-        gap = bar_w * 0.6
-        max_h = pill.height() * 0.6
-        total = 16 * bar_w + 15 * gap
-        x0 = left + (width - total) / 2
+        total = self.WAVE_BARS * self.BAR_W + (self.WAVE_BARS - 1) * self.BAR_GAP
+        x0 = pill.center().x() - total / 2.0
+        max_h = pill.height() * 0.62
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(qcolor(THEME.warning))
-        for i in range(16):
-            weight = 1.0 - abs(i - 7.5) * 0.045  # gentle centre emphasis
-            h = max(3.0, self.display_level(i) * weight * max_h)
-            rect = QRectF(x0 + i * (bar_w + gap), cy - h / 2.0, bar_w, h)
-            p.drawRoundedRect(rect, bar_w / 2, bar_w / 2)
+        for i in range(self.WAVE_BARS):
+            level = self.wave_bar_level(i)
+            h = max(3.0, level * max_h)
+            rect = QRectF(x0 + i * (self.BAR_W + self.BAR_GAP), cy - h / 2.0, self.BAR_W, h)
+            p.setBrush(_wave_color(i, self.WAVE_BARS))
+            p.drawRoundedRect(rect, self.BAR_W / 2, self.BAR_W / 2)
+
+    def cancel_fraction_left(self) -> float:
+        import time as _time
+        if not self._cancel_deadline:
+            return 0.0
+        return max(0.0, min(1.0, (self._cancel_deadline - _time.monotonic()) / 5.0))
+
+    def _paint_cancelled(self, p: QPainter, pill: QRectF) -> None:
+        p.setPen(QColor("#FAF8F5"))
+        font = QFont(ui_font_family(), 9)
+        font.setWeight(QFont.Weight.Medium)
+        p.setFont(font)
+        p.drawText(QRectF(pill.left() + 12, pill.top(), pill.width() - 80, pill.height() - 4),
+                   int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), "Transcript cancelled")
+        frac = self.cancel_fraction_left()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#6366F1"))
+        p.drawRect(QRectF(pill.left() + 8, pill.bottom() - 4, (pill.width() - 16) * frac, 2))
 
     def _paint_processing(self, p: QPainter, pill: QRectF) -> None:
-        left, width = pill.left() + 28, pill.width() - 56
-        bar_h = 4.0
-        y = pill.center().y() - bar_h / 2
+        """9 muted bars on the left, 8-spoke spinner on the right. No progress bar."""
+        import math
+
+        cy = pill.center().y()
+        n, bw, gap = 9, 2.0, 3.0
+        x0 = pill.left() + 12
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(qcolor(THEME.border))
-        p.drawRoundedRect(QRectF(left, y, width, bar_h), 2, 2)
-        pulse_w = 44.0
-        # Smooth ping-pong sweep at 60 FPS
-        phase = self._pulse_phase / 48.0
-        t = phase if phase <= 1.0 else 2.0 - phase
-        eased = t * t * (3 - 2 * t)
-        p.setBrush(qcolor(THEME.warning))
-        p.drawRoundedRect(QRectF(left + eased * (width - pulse_w), y, pulse_w, bar_h), 2, 2)
+        p.setBrush(QColor("#8C857D"))
+        for i in range(n):
+            breath = 0.55 + 0.45 * math.sin(self._pulse_phase / 8.0 + i * 0.55)
+            h = 4.0 + breath * 12.0
+            rect = QRectF(x0 + i * (bw + gap), cy - h / 2.0, bw, h)
+            p.drawRoundedRect(rect, 1, 1)
+        cx = pill.right() - 14
+        for i in range(8):
+            age = (i - self._spin_frame) % 8
+            tone = 0xFA - age * ((0xFA - 0x3D) // 7)
+            pen = QPen(QColor(tone, tone - 6 if tone > 0x3D else tone, max(0x33, tone - 12)), 2.0)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(pen)
+            ang = i * math.pi / 4
+            p.drawLine(
+                QPointF(cx + math.cos(ang) * 3, cy + math.sin(ang) * 3),
+                QPointF(cx + math.cos(ang) * 7, cy + math.sin(ang) * 7),
+            )
 
     def _paint_status(self, p: QPainter, pill: QRectF) -> None:
         dot = {
@@ -746,12 +889,12 @@ class FloatingPill(QWidget):
             p.drawText(sub_rect, align, fm_sub.elidedText(self._subtitle, Qt.TextElideMode.ElideRight, text_width))
 
     def _paint_preview_card(self, p: QPainter) -> None:
-        """Rounded transcript card; text clipped to the card and scrolled to the bottom."""
+        """Rounded transcript card in matching dark espresso; clipped, scrolled to bottom."""
         card = self._preview_rect().adjusted(1.0, 1.0, -1.0, -1.0)
         path = QPainterPath()
         path.addRoundedRect(card, 14.0, 14.0)
-        p.fillPath(path, qcolor(THEME.surface))
-        p.setPen(QPen(qcolor(THEME.border_strong), 1.0))
+        p.fillPath(path, QColor(self.ESPRESSO))
+        p.setPen(QPen(QColor(255, 255, 255, 36), 1.0))
         p.drawPath(path)
 
         pad = self.PREVIEW_PAD
@@ -760,7 +903,7 @@ class FloatingPill(QWidget):
         p.setClipRect(inner)
         p.setFont(self._preview_font())
         muted = self._preview_hint or not self._preview_text
-        p.setPen(qcolor(THEME.text_muted if muted else THEME.text_primary))
+        p.setPen(QColor("#A8A29E") if muted else QColor("#FAF8F5"))
         text_rect = QRectF(inner.left(), inner.top() - self._scroll, inner.width(), 100000)
         p.drawText(text_rect, int(Qt.TextFlag.TextWordWrap) | int(Qt.AlignmentFlag.AlignLeft) | int(Qt.AlignmentFlag.AlignTop),
                    self._preview_text or "Listening…")
@@ -768,17 +911,27 @@ class FloatingPill(QWidget):
         # Soft fade at the top edge once older lines scroll out of view.
         if self._scroll > 1:
             fade = QLinearGradient(0, card.top() + 1, 0, card.top() + pad + 10)
-            fade.setColorAt(0.0, qcolor(THEME.surface, 255))
-            fade.setColorAt(1.0, qcolor(THEME.surface, 0))
+            fade.setColorAt(0.0, QColor(self.ESPRESSO))
+            faded = QColor(self.ESPRESSO); faded.setAlpha(0)
+            fade.setColorAt(1.0, faded)
             p.fillRect(QRectF(card.left() + 8, card.top() + 1, card.width() - 16, pad + 10), fade)
 
 
+def _wave_color(index: int, count: int) -> QColor:
+    """Center bars are logo indigo; outer bars fade to warm white."""
+    span = max(1, (count - 1) / 2)
+    t = abs(index - (count - 1) / 2) / span
+    def mix(a: int, b: int) -> int:
+        return int(a + (b - a) * t)
+    return QColor(mix(0x63, 0xFA), mix(0x66, 0xF8), mix(0xF1, 0xF5))
+
+
 class _PillIconButton(QWidget):
-    """Round icon button (✕ / ✓): 28 px hit area, semantic tint on hover, deeper on press."""
+    """Bold circular chip (22px): muted charcoal ✕ / warm-white ✓, 2px glyph strokes."""
 
     clicked = Signal()
-    SIZE = 28
-    ICON = 13
+    SIZE = 22
+    ICON = 9
 
     def __init__(self, icon_name: IconName, parent: QWidget, tooltip: str = "") -> None:
         super().__init__(parent)
@@ -793,13 +946,18 @@ class _PillIconButton(QWidget):
     def _tone(self) -> str:
         return THEME.recording if self._icon_name == IconName.CLOSE else THEME.success
 
+    def chip_color(self) -> QColor:
+        """Solid chip fill: charcoal (cancel) / warm white (confirm), brighter on hover."""
+        if self._icon_name == IconName.CLOSE:
+            return QColor("#523A36" if (self._hover or self._pressed) else "#38332E")
+        return QColor("#FFFFFF" if (self._hover or self._pressed) else "#FAF8F5")
+
+    def glyph_color(self) -> QColor:
+        return QColor("#FAF8F5") if self._icon_name == IconName.CLOSE else QColor("#141210")
+
     def tint_color(self) -> QColor | None:
-        """Background tint for the current state (None = no fill). Always a valid colour."""
-        if self._pressed:
-            return qcolor(self._tone(), 64)
-        if self._hover:
-            return qcolor(self._tone(), 34)
-        return None
+        """Legacy tint hook (kept for compatibility): the chip itself is the fill now."""
+        return self.chip_color()
 
     def set_hover(self, hover: bool) -> None:
         if hover != self._hover:
@@ -836,18 +994,28 @@ class _PillIconButton(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        tint = self.tint_color()
-        if tint is not None:
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(tint)
-            p.drawEllipse(QRectF(1, 1, self.width() - 2, self.height() - 2))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(self.chip_color())
+        p.drawEllipse(QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0))
 
-        from cadence.ui.icons import _get_icon_pixmap
-
-        # Tactile press: icon shrinks slightly (scale 0.92) instead of changing colour.
-        size = self.ICON * (0.92 if self._pressed else 1.0)
-        rect = QRectF((self.width() - size) / 2, (self.height() - size) / 2, size, size)
-        p.drawPixmap(rect.toRect(), _get_icon_pixmap(self._icon_name, self.ICON, self._tone()))
+        # Bold glyph strokes drawn directly (2.2px): white × on charcoal, espresso ✓ on white.
+        scale = 0.92 if self._pressed else 1.0
+        s = self.ICON * scale
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        pen = QPen(self.glyph_color(), 2.0)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        if self._icon_name == IconName.CLOSE:
+            r = s / 2.0
+            p.drawLine(QPointF(cx - r, cy - r), QPointF(cx + r, cy + r))
+            p.drawLine(QPointF(cx + r, cy - r), QPointF(cx - r, cy + r))
+        else:
+            path = QPainterPath()
+            path.moveTo(cx - s * 0.55, cy + s * 0.02)
+            path.lineTo(cx - s * 0.18, cy + s * 0.42)
+            path.lineTo(cx + s * 0.55, cy - s * 0.42)
+            p.drawPath(path)
         p.end()
 
 

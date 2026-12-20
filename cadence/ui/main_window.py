@@ -20,17 +20,20 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMessageBox,
+    QFileDialog,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QSpinBox,
     QStackedWidget,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
-from cadence.config import DEFAULT_SETTINGS, THEME, ThemeMode, set_theme_mode
+from cadence.config import DEFAULT_SETTINGS, THEME, ThemeMode, get_meetings_dir, set_theme_mode
 from cadence.core.audio import AudioRecorder
 from cadence.core.database import Database
 from cadence.core.hardware import gpu_ready, readiness_label
@@ -67,7 +70,8 @@ from cadence.ui.icons import (
 )
 from cadence.core.downloader import DownloadTelemetry
 from cadence.ui.onboarding import ModelDownloadWorker, OnboardingWizard
-from cadence.ui.theme import apply_tooltip_palette, build_stylesheet
+from cadence.ui.theme import apply_tooltip_palette, build_stylesheet, style_meeting_viewer
+from cadence.core.meeting_recorder import MeetingRecorder
 from cadence.ui.widgets import (
     HomeFeedCard,
     ShortcutRecorderButton,
@@ -151,6 +155,8 @@ class MainWindow(QMainWindow):
 
     theme_changed = Signal(ThemeMode)
     engine_ready = Signal()  # emitted after a new model is installed/activated
+    summary_ready = Signal(object)
+    meeting_progress = Signal(int, int, str)
 
     def __init__(
         self,
@@ -167,6 +173,8 @@ class MainWindow(QMainWindow):
         self.setWindowIcon(cadence_app_icon())  # main window + Windows taskbar
         self.resize(1100, 720)
         self.setMinimumSize(1020, 680)
+        self.summary_ready.connect(self._on_summary_ready)
+        self.meeting_progress.connect(self._on_meeting_progress)
 
         self.db = db
         self._controller = None
@@ -176,6 +184,8 @@ class MainWindow(QMainWindow):
         self._on_open_window = on_open_window
 
         self._dynamic_pages: list = []
+        # Per-tab cache: only re-render a page when its data actually changed.
+        self._page_dirty: dict[str, bool] = {"home": True, "meetings": True, "dictionary": True}
         self._settings_dialog: SettingsDialog | None = None
         self._nav_buttons: list[QPushButton] = []
         self._active_index = 0
@@ -212,6 +222,7 @@ class MainWindow(QMainWindow):
 
     def _bind_controller(self, controller) -> None:
         self._controller = controller
+        self._on_retry = controller.retry_transcription
 
     def _on_play_wav(self, audio_path: str) -> bool:
         """Play a saved dictation WAV through the Win32 mixer."""
@@ -290,6 +301,7 @@ class MainWindow(QMainWindow):
             if app:
                 app.setStyleSheet(build_stylesheet(mode))
                 apply_tooltip_palette(mode)
+                self._style_meeting_viewers(mode)
             clear_icon_cache()
             for widget in (self, self._settings_dialog):
                 if widget is not None:
@@ -384,9 +396,10 @@ class MainWindow(QMainWindow):
 
         nav_items = [
             (IconName.HOME, "Home", 0),
-            (IconName.DICTIONARY, "Dictionary", 1),
-            (IconName.MODELS, "Models", 2),
-            (IconName.SHORTCUTS, "Shortcuts", 3),
+            (IconName.MEETINGS, "Meetings", 1),
+            (IconName.DICTIONARY, "Dictionary", 2),
+            (IconName.MODELS, "Models", 3),
+            (IconName.SHORTCUTS, "Shortcuts", 4),
         ]
         for icon_name, label, idx in nav_items:
             btn = self._create_nav_button(icon_name, label, idx)
@@ -414,7 +427,7 @@ class MainWindow(QMainWindow):
         rail_layout.addSpacing(12)
 
         # Bottom: Settings only (Account lives inside Settings)
-        settings_btn = self._create_nav_button(IconName.SETTINGS, "Settings", 4)
+        settings_btn = self._create_nav_button(IconName.SETTINGS, "Settings", 5)
         settings_btn.clicked.connect(self._open_settings)
         rail_layout.addWidget(settings_btn)
         self._nav_buttons.append(settings_btn)
@@ -432,6 +445,7 @@ class MainWindow(QMainWindow):
         sheet_layout.addWidget(self.stack, 1)
 
         self._page_home = self._build_home_page()
+        self._page_meetings = self._build_meetings_page()
         self._page_dictionary = self._build_dictionary_page()
         self._page_models = QWidget()
         self._page_models.setObjectName("ModelsPage")
@@ -440,7 +454,7 @@ class MainWindow(QMainWindow):
         self._register_dynamic_page(self._page_models, ml, PAGE_MAX_CONTENT_WIDTH)
         self._models_layout = ml
         self._page_shortcuts = self._build_shortcuts_page()
-        for page in (self._page_home, self._page_dictionary, self._page_models, self._page_shortcuts):
+        for page in (self._page_home, self._page_meetings, self._page_dictionary, self._page_models, self._page_shortcuts):
             self.stack.addWidget(page)
         self._refresh_models()
 
@@ -534,15 +548,29 @@ class MainWindow(QMainWindow):
             btn.style().polish(btn)
             btn.update()
 
+    _PAGE_NAMES = {0: "home", 1: "meetings", 2: "dictionary"}
+
+    def _mark_page_dirty(self, *names: str) -> None:
+        for name in names:
+            self._page_dirty[name] = True
+
+    def _refresh_page(self, name: str) -> None:
+        if name == "home":
+            self.refresh_history()
+        elif name == "meetings":
+            self.refresh_meetings()
+        elif name == "dictionary":
+            self.refresh_dictionary()
+
     def _switch_page(self, index: int) -> None:
+        """Instant tab switch: setCurrentIndex, then re-render only if the tab is dirty."""
         self._set_active_nav(index)
         self.stack.setCurrentIndex(index)
         self._apply_dynamic_margins()
         QTimer.singleShot(0, self._apply_dynamic_margins)
-        if index == 0:
-            self.refresh_history()
-        elif index == 1:
-            self.refresh_dictionary()
+        name = self._PAGE_NAMES.get(index)
+        if name is not None and self._page_dirty.get(name, True):
+            self._refresh_page(name)
 
     # ------------------------------------------------------------------
     # Pages
@@ -746,6 +774,7 @@ class MainWindow(QMainWindow):
         self.refresh_stats()
         self.refresh_greeting()
         log.info("home feed refreshed: %d rows visible", len(entries))
+        self._page_dirty["home"] = False
 
     def _update_search_count(self, query: str, count: int, home: bool) -> None:
         label = getattr(self, "_search_count_lbl" if home else "_dict_search_count_lbl", None)
@@ -770,6 +799,414 @@ class MainWindow(QMainWindow):
     # Dictionary page
     # ------------------------------------------------------------------
 
+    # ------------------------------------------------------------------
+    # Meetings page (100% local recording + notes)
+    # ------------------------------------------------------------------
+
+    def _build_meetings_page(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("MeetingsPage")
+        layout = QVBoxLayout(page)
+        layout.setSpacing(14)
+        self._register_dynamic_page(page, layout, HOME_MAX_CONTENT_WIDTH)
+        self._meetings_layout = layout
+        self._meeting_id: int | None = None
+        self._meeting_recorder = None
+        self._meeting_thread = None
+        self._meeting_result: dict | None = None
+
+        layout.addWidget(_section_label("MEETINGS"))
+
+        controls = QHBoxLayout()
+        controls.setSpacing(10)
+        self._meeting_title_input = QLineEdit()
+        self._meeting_title_input.setObjectName("MeetingTitleInput")
+        self._meeting_title_input.setPlaceholderText("Meeting title (optional)…")
+        self._meeting_title_input.returnPressed.connect(self._start_meeting)
+        controls.addWidget(self._meeting_title_input, 1)
+        self._meeting_timer_lbl = QLabel("00:00:00")
+        self._meeting_timer_lbl.setObjectName("MeetingTimer")
+        controls.addWidget(self._meeting_timer_lbl)
+        self._meeting_start_btn = QPushButton("Start")
+        self._meeting_start_btn.setObjectName("PrimaryButton")
+        self._meeting_start_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self._meeting_start_btn.clicked.connect(self._start_meeting)
+        controls.addWidget(self._meeting_start_btn)
+        self._meeting_pause_btn = QPushButton("Pause")
+        self._meeting_pause_btn.setObjectName("SecondaryButton")
+        self._meeting_pause_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self._meeting_pause_btn.setEnabled(False)
+        self._meeting_pause_btn.clicked.connect(self._toggle_meeting_pause)
+        controls.addWidget(self._meeting_pause_btn)
+        self._meeting_stop_btn = QPushButton("Stop")
+        self._meeting_stop_btn.setObjectName("SecondaryButton")
+        self._meeting_stop_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self._meeting_stop_btn.setEnabled(False)
+        self._meeting_stop_btn.clicked.connect(self._stop_meeting)
+        controls.addWidget(self._meeting_stop_btn)
+        layout.addLayout(controls)
+
+        self._meeting_status_lbl = QLabel("Record mic + system audio locally. Nothing leaves this PC.")
+        self._meeting_status_lbl.setObjectName("DialogSubtitle")
+        layout.addWidget(self._meeting_status_lbl)
+        self._meeting_bar = QProgressBar()
+        self._meeting_bar.setRange(0, 100)
+        self._meeting_bar.setTextVisible(False)
+        self._meeting_bar.setFixedHeight(4)
+        self._meeting_bar.setStyleSheet(
+            "QProgressBar { background:#E7E2DA; border:none; border-radius:2px; }"
+            "QProgressBar::chunk { background:#6366F1; border-radius:2px; }"
+        )
+        self._meeting_bar.hide()
+        layout.addWidget(self._meeting_bar)
+
+        list_scroll = _configure_scroll_area(QScrollArea())
+        list_scroll.setObjectName("MeetingsScroll")
+        list_viewport = QWidget()
+        self._meetings_list = QVBoxLayout(list_viewport)
+        self._meetings_list.setContentsMargins(0, 0, 4, 0)
+        self._meetings_list.setSpacing(8)
+        list_scroll.setWidget(list_viewport)
+        layout.addWidget(list_scroll, 1)
+
+        # Detail: Overview / Full Transcript tabs + actions
+        detail_head = QHBoxLayout()
+        detail_head.setSpacing(10)
+        self._meeting_detail_title = QLabel("No meeting selected")
+        self._meeting_detail_title.setObjectName("SectionLabel")
+        detail_head.addWidget(self._meeting_detail_title)
+        detail_head.addStretch()
+        self._meeting_tab_buttons: dict[str, QPushButton] = {}
+        for label, idx in (("Overview", 0), ("Full Transcript", 1)):
+            btn = QPushButton(label)
+            btn.setObjectName("ThemeBtn")
+            btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            btn.clicked.connect(lambda _=False, i=idx: self._switch_meeting_tab(i))
+            detail_head.addWidget(btn)
+            self._meeting_tab_buttons[label] = btn
+        layout.addLayout(detail_head)
+
+        self._meeting_detail_stack = QStackedWidget()
+        self._meeting_overview_edit = QTextEdit()
+        self._meeting_overview_edit.setObjectName("MeetingOverview")
+        self._meeting_overview_edit.setReadOnly(True)
+        self._meeting_overview_edit.setPlaceholderText("Overview summary will appear here after transcription…")
+        self._meeting_transcript_edit = QPlainTextEdit()
+        self._meeting_transcript_edit.setObjectName("MeetingTranscript")
+        self._meeting_transcript_edit.setReadOnly(True)
+        self._meeting_transcript_edit.setPlaceholderText("Full transcript will appear here after transcription…")
+        self._style_meeting_viewers()
+        self._meeting_detail_stack.addWidget(self._meeting_overview_edit)
+        self._meeting_detail_stack.addWidget(self._meeting_transcript_edit)
+        layout.addWidget(self._meeting_detail_stack, 2)
+        self._switch_meeting_tab(0)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(10)
+        for label, handler in (
+            ("Copy", self._copy_meeting_text),
+            ("Regenerate Summary", self._regenerate_meeting_summary),
+            ("Export Markdown", self._export_meeting_markdown),
+            ("Delete", self._delete_selected_meeting),
+        ):
+            btn = QPushButton(label)
+            btn.setObjectName("SecondaryButton")
+            btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            btn.clicked.connect(handler)
+            if label == "Regenerate Summary":
+                self._regen_btn = btn
+            actions.addWidget(btn)
+        actions.addStretch()
+        layout.addLayout(actions)
+
+        self._meeting_timer = QTimer(self)
+        self._meeting_timer.setInterval(250)
+        self._meeting_timer.timeout.connect(self._tick_meeting_timer)
+        self._meeting_poll = QTimer(self)
+        self._meeting_poll.setInterval(400)
+        self._meeting_poll.timeout.connect(self._poll_meeting_thread)
+        return page
+
+    def _switch_meeting_tab(self, index: int) -> None:
+        if hasattr(self, "_meeting_detail_stack"):
+            self._meeting_detail_stack.setCurrentIndex(index)
+        for label, btn in getattr(self, "_meeting_tab_buttons", {}).items():
+            active = (label == "Overview") == (index == 0)
+            btn.setProperty("active", "true" if active else "false")
+            btn.style().unpolish(btn); btn.style().polish(btn)
+
+    def _tick_meeting_timer(self) -> None:
+        if self._meeting_recorder is not None:
+            self._meeting_timer_lbl.setText(self._meeting_recorder.elapsed_text())
+
+    def _start_meeting(self) -> None:
+        if self._meeting_recorder is not None and self._meeting_recorder.is_recording:
+            return
+        import time as _time
+
+        title = self._meeting_title_input.text().strip() or _time.strftime("Meeting — %Y-%m-%d %H:%M")
+        meeting_id = self.db.create_meeting(title)
+        folder = get_meetings_dir() / str(meeting_id)
+        self.db.update_meeting(meeting_id, folder=str(folder))
+        settings = self.db.get_all_settings()
+        dev_raw = settings.get("audio_device_index", "").strip()
+        recorder = MeetingRecorder(
+            meeting_id,
+            meetings_root=get_meetings_dir(),
+            device_index=int(dev_raw) if dev_raw.isdigit() else None,
+            device_name=settings.get("audio_device_name", ""),
+        )
+        self._meeting_recorder = recorder
+        self._meeting_id = meeting_id
+        recorder.start()
+        self._meeting_start_btn.setEnabled(False)
+        self._meeting_pause_btn.setEnabled(True)
+        self._meeting_pause_btn.setText("Pause")
+        self._meeting_stop_btn.setEnabled(True)
+        self._meeting_title_input.setEnabled(False)
+        self._meeting_timer.start()
+        self._meeting_status_lbl.setText(
+            recorder.status_note or "Recording mic + system audio locally…"
+        )
+        self.refresh_meetings()
+        self.show_toast("Meeting recording started")
+
+    def _toggle_meeting_pause(self) -> None:
+        recorder = self._meeting_recorder
+        if recorder is None:
+            return
+        if recorder.is_recording:
+            recorder.pause()
+            self._meeting_pause_btn.setText("Resume")
+            self._meeting_status_lbl.setText("Paused.")
+        else:
+            recorder.start()
+            self._meeting_pause_btn.setText("Pause")
+            self._meeting_status_lbl.setText(recorder.status_note or "Recording…")
+
+    def _stop_meeting(self) -> None:
+        recorder = self._meeting_recorder
+        if recorder is None or self._meeting_id is None:
+            return
+        import time as _time
+
+        chunks = recorder.stop()
+        duration = int(recorder.elapsed_seconds())
+        meeting_id = self._meeting_id
+        self.db.update_meeting(meeting_id, status="processing", ended_at=_time.time(), duration_sec=duration)
+        self._meeting_timer.stop()
+        self._meeting_timer_lbl.setText(recorder.elapsed_text())
+        self._meeting_start_btn.setEnabled(True)
+        self._meeting_pause_btn.setEnabled(False)
+        self._meeting_pause_btn.setText("Pause")
+        self._meeting_stop_btn.setEnabled(False)
+        self._meeting_title_input.setEnabled(True)
+        self._meeting_status_lbl.setText(f"Stopped ({len(chunks)} chunk(s)) — transcribing locally…")
+        self._finish_meeting_async(meeting_id, recorder.folder_path)
+
+    def _finish_meeting_async(self, meeting_id: int, folder) -> None:
+        from cadence.core.meeting_notes import transcribe_meeting
+
+        settings = self.db.get_all_settings()
+        transcriber = self._controller.transcriber if self._controller is not None else None
+        cleaner = self._controller.cleaner if self._controller is not None else None
+
+        self._meeting_started = 0.0
+
+        def work() -> None:
+            try:
+                def progress(done: int, total: int, phase: str) -> None:
+                    self.meeting_progress.emit(done, total, phase)
+
+                overview, transcript = transcribe_meeting(
+                    folder, settings, transcriber=transcriber, cleaner=cleaner, on_progress=progress
+                )
+                self._meeting_result = {"id": meeting_id, "overview": overview, "transcript": transcript}
+            except Exception as exc:  # noqa: BLE001
+                self._meeting_result = {"id": meeting_id, "overview": "", "transcript": "", "error": str(exc)}
+
+        self._meeting_thread = threading.Thread(target=work, name="CadenceMeetingNotes", daemon=True)
+        self._meeting_thread.start()
+        self._meeting_poll.start()
+        import time as _time
+        self._meeting_started = _time.monotonic()
+        self._meeting_bar.setValue(0)
+        self._meeting_bar.show()
+
+    def _on_meeting_progress(self, done: int, total: int, phase: str) -> None:
+        import time as _time
+        if phase == "summary":
+            self._meeting_bar.setValue(100)
+            self._meeting_status_lbl.setText("Generating summary...")
+            return
+        pct = int(100 * done / total) if total else 0
+        elapsed = max(0.1, _time.monotonic() - getattr(self, "_meeting_started", _time.monotonic()))
+        eta = int(elapsed / max(done, 1) * max(total - done, 0))
+        unit = f"{eta // 60} min" if eta >= 60 else f"{eta} sec"
+        self._meeting_bar.setValue(min(99, pct))
+        self._meeting_bar.show()
+        self._meeting_status_lbl.setText(f"Transcribing: {pct}% • ETA ~{unit} • Chunk {done}/{total}")
+
+    def _poll_meeting_thread(self) -> None:
+        if self._meeting_thread is None or self._meeting_thread.is_alive():
+            return
+        self._meeting_poll.stop()
+        result = self._meeting_result or {}
+        self._meeting_result = None
+        meeting_id = result.get("id", self._meeting_id)
+        if meeting_id is not None:
+            self.db.update_meeting(
+                meeting_id, status="failed" if result.get("error") else "completed",
+                overview=result.get("overview", ""), transcript=result.get("transcript", ""),
+            )
+        self._meeting_status_lbl.setText(
+            "Transcription failed — audio is saved locally." if result.get("error") else "Meeting ready."
+        )
+        if hasattr(self, "_meeting_bar"):
+            self._meeting_bar.hide()
+        if not result.get("error"):
+            self.show_toast("Meeting transcribed")
+        self.refresh_meetings()
+        if meeting_id is not None:
+            self._open_meeting(meeting_id)
+
+    def refresh_meetings(self) -> None:
+        if not hasattr(self, "_meetings_list"):
+            return
+        while self._meetings_list.count() > 0:
+            item = self._meetings_list.takeAt(0)
+            if item.widget():
+                w = item.widget(); w.setParent(None); w.deleteLater()
+        import time as _time
+
+        for meeting in self.db.list_meetings():
+            row = QFrame()
+            row.setObjectName("MeetingRow")
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(14, 10, 14, 10)
+            rl.setSpacing(10)
+            when = _time.strftime("%Y-%m-%d %H:%M", _time.localtime(meeting.started_at))
+            mins = meeting.duration_sec // 60
+            label = QLabel(f"{meeting.title or 'Untitled'}  ·  {when}  ·  {mins} min  ·  {meeting.status}")
+            label.setObjectName("DictWord")
+            rl.addWidget(label, 1)
+            open_btn = QPushButton("Open")
+            open_btn.setObjectName("SecondaryButton")
+            open_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            open_btn.clicked.connect(lambda _=False, mid=meeting.id: self._open_meeting(mid))
+            rl.addWidget(open_btn)
+            del_btn = QPushButton("Delete")
+            del_btn.setObjectName("SecondaryButton")
+            del_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            del_btn.clicked.connect(lambda _=False, mid=meeting.id: self._confirm_delete_meeting(mid))
+            rl.addWidget(del_btn)
+            self._meetings_list.addWidget(row)
+        self._meetings_list.addStretch()
+        self._page_dirty["meetings"] = False
+
+    def _open_meeting(self, meeting_id: int) -> None:
+        meeting = self.db.get_meeting(meeting_id)
+        if meeting is None:
+            return
+        self._meeting_id = meeting_id
+        self._meeting_detail_title.setText(meeting.title or "Untitled Meeting")
+        self._show_meeting_overview(meeting.overview)
+        self._meeting_transcript_edit.setPlainText(meeting.transcript)
+        self._switch_meeting_tab(0)
+
+    def _selected_meeting(self):
+        return self.db.get_meeting(self._meeting_id) if self._meeting_id else None
+
+    def _copy_meeting_text(self) -> None:
+        text = (self._meeting_transcript_edit.toPlainText() if self._meeting_detail_stack.currentIndex() == 1
+                else getattr(self, "_meeting_overview_raw", "") or self._meeting_overview_edit.toPlainText())
+        if text.strip():
+            copy_to_clipboard(text)
+            self.show_toast("Copied to clipboard")
+
+    def _regenerate_meeting_summary(self) -> None:
+        meeting = self._selected_meeting()
+        if meeting is None or not meeting.transcript.strip():
+            self.show_toast("No transcript to summarise yet")
+            return
+        if getattr(self, "_summary_thread", None) is not None and self._summary_thread.is_alive():
+            return
+        from cadence.core.meeting_notes import generate_overview
+
+        btn = self._regen_btn
+        btn.setEnabled(False)
+        btn.setText("Summarizing...")
+        meeting_id = meeting.id
+        transcript = meeting.transcript
+        settings = self.db.get_all_settings()
+        cleaner = self._controller.cleaner if self._controller is not None else None
+
+        def work() -> None:
+            try:
+                overview = generate_overview(transcript, settings, cleaner=cleaner)
+                self.summary_ready.emit({"ok": True, "id": meeting_id, "overview": overview})
+            except Exception as exc:  # noqa: BLE001
+                self.summary_ready.emit({"ok": False, "id": meeting_id, "error": str(exc)})
+
+        self._summary_thread = threading.Thread(target=work, name="CadenceSummary", daemon=True)
+        self._summary_thread.start()
+
+    def _on_summary_ready(self, result: object) -> None:
+        btn = getattr(self, "_regen_btn", None)
+        if btn is not None:
+            btn.setEnabled(True)
+            btn.setText("Regenerate Summary")
+        if not isinstance(result, dict) or not result.get("ok"):
+            self.show_toast(str((result or {}).get("error") or "Summary failed"))
+            return
+        overview = str(result.get("overview") or "")
+        meeting_id = result.get("id")
+        if meeting_id is not None:
+            self.db.update_meeting(meeting_id, overview=overview)
+        if self._meeting_id == meeting_id:
+            self._show_meeting_overview(overview)
+            self._switch_meeting_tab(0)
+        first = overview.splitlines()[0] if overview else ""
+        self.show_toast(first if first.startswith("Summary unavailable:") else "Summary updated")
+
+    def _export_meeting_markdown(self) -> None:
+        meeting = self._selected_meeting()
+        if meeting is None:
+            self.show_toast("Select a meeting first")
+            return
+        from cadence.core.meeting_notes import meeting_to_markdown
+
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Meeting Markdown", f"{(meeting.title or 'meeting').replace(' ', '_')}.md", "Markdown (*.md)"
+        )
+        if path:
+            Path(path).write_text(
+                meeting_to_markdown(meeting.title, meeting.overview, meeting.transcript), encoding="utf-8"
+            )
+            self.show_toast("Meeting exported")
+
+    def _confirm_delete_meeting(self, meeting_id: int) -> None:
+        self._meeting_id = meeting_id
+        if QMessageBox.question(self, "Delete meeting", "Delete this meeting and its audio?") != QMessageBox.StandardButton.Yes:
+            return
+        self._delete_selected_meeting()
+
+    def _delete_selected_meeting(self) -> None:
+        meeting = self._selected_meeting()
+        if meeting is None:
+            return
+        import shutil
+
+        if meeting.folder:
+            shutil.rmtree(meeting.folder, ignore_errors=True)
+        self.db.delete_meeting(meeting.id)
+        self._meeting_id = None
+        self._meeting_detail_title.setText("No meeting selected")
+        self._meeting_overview_edit.clear()
+        self._meeting_transcript_edit.clear()
+        self.refresh_meetings()
+        self.show_toast("Meeting deleted")
+
     def _build_dictionary_page(self) -> QWidget:
         page = QWidget()
         page.setObjectName("DictionaryPage")
@@ -779,20 +1216,8 @@ class MainWindow(QMainWindow):
         self._dictionary_layout = layout
         layout.addWidget(_section_label("DICTIONARY"))
 
-        # Segmented tabs: keep the user's own words uncluttered, but let them browse the
-        # built-in Cadence Brain (250+ terms) and verify it directly in the app.
-        tabs = QHBoxLayout()
-        tabs.setSpacing(10)
+        # Built-in brain stays loaded in cleaner.py / Whisper hints. No tab for it.
         self._dict_tab_buttons: dict[str, QPushButton] = {}
-        for label, value in (("My Words", "mine"), ("Built-in Brain", "brain")):
-            btn = QPushButton(label)
-            btn.setObjectName("ThemeBtn")  # same segmented look as the Theme and pill toggles
-            btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-            btn.clicked.connect(lambda _=False, v=value: self._set_dict_tab(v))
-            tabs.addWidget(btn)
-            self._dict_tab_buttons[value] = btn
-        tabs.addStretch()
-        layout.addLayout(tabs)
         self._dict_tab = "mine"
         self._dict_search = QLineEdit()
         self._dict_search.setObjectName("DictionarySearch")
@@ -805,6 +1230,41 @@ class MainWindow(QMainWindow):
         search_row.addWidget(self._dict_search, 1)
         search_row.addWidget(self._dict_search_count_lbl)
         layout.addLayout(search_row)
+
+        # Two Wispr-style add modes: a plain vocabulary term, or a heard -> write-as rule.
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(10)
+        self._dict_add_mode = "single"
+        self._dict_mode_buttons: dict[str, QPushButton] = {}
+        for label, value in (("Single Word", "single"), ("Correct a Spelling", "spelling")):
+            btn = QPushButton(label)
+            btn.setObjectName("ThemeBtn")
+            btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            btn.clicked.connect(lambda _=False, v=value: self._set_dict_add_mode(v))
+            mode_row.addWidget(btn)
+            self._dict_mode_buttons[value] = btn
+        mode_row.addStretch()
+        layout.addLayout(mode_row)
+
+        self._dict_rule_row = QWidget()
+        rule_l = QHBoxLayout(self._dict_rule_row)
+        rule_l.setContentsMargins(0, 0, 0, 0)
+        rule_l.setSpacing(8)
+        self._dict_heard_input = QLineEdit()
+        self._dict_heard_input.setObjectName("DictionaryHeardInput")
+        self._dict_heard_input.setPlaceholderText("When heard: open mouse bot")
+        self._dict_heard_input.returnPressed.connect(self._add_dictionary_word)
+        rule_l.addWidget(self._dict_heard_input, 1)
+        arrow = QLabel("→")
+        arrow.setObjectName("DialogSubtitle")
+        rule_l.addWidget(arrow)
+        self._dict_write_input = QLineEdit()
+        self._dict_write_input.setObjectName("DictionaryWriteAsInput")
+        self._dict_write_input.setPlaceholderText("Write as: OpenMausBot")
+        self._dict_write_input.returnPressed.connect(self._add_dictionary_word)
+        rule_l.addWidget(self._dict_write_input, 1)
+        self._dict_rule_row.setVisible(False)
+        layout.addWidget(self._dict_rule_row)
 
         add_row = QHBoxLayout()
         add_row.setSpacing(8)
@@ -856,19 +1316,50 @@ class MainWindow(QMainWindow):
         self._dict_list.setSpacing(0)
         scroll.setWidget(viewport)
         layout.addWidget(scroll, 1)
-        self._set_dict_tab("mine")  # highlights the tab; also shows the add/import controls
         self.refresh_dictionary()
         return page
 
+    def _set_dict_add_mode(self, mode: str) -> None:
+        self._dict_add_mode = "spelling" if mode == "spelling" else "single"
+        for value, btn in getattr(self, "_dict_mode_buttons", {}).items():
+            btn.setProperty("active", "true" if value == self._dict_add_mode else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        if hasattr(self, "_dict_rule_row"):
+            self._dict_rule_row.setVisible(self._dict_add_mode == "spelling")
+        if hasattr(self, "_dict_input"):
+            self._dict_input.setPlaceholderText(
+                "Add a word or term… (or type heard -> write as)"
+                if self._dict_add_mode == "single"
+                else "Shortcut: type heard -> write as, then Add"
+            )
+
     def _add_dictionary_word(self) -> None:
-        """Insert the typed term immediately (Enter or Add), clear, and refresh."""
+        """Insert the typed term or heard -> write-as rule, clear, refresh, mirror notes."""
         if not hasattr(self, "_dict_input"):
             return
-        text = self._dict_input.text().strip()
-        if not text:
-            return
+        if getattr(self, "_dict_add_mode", "single") == "spelling":
+            heard = self._dict_heard_input.text().strip()
+            written = self._dict_write_input.text().strip()
+            if not heard or not written:
+                self.show_toast("Enter both 'When heard' and 'Write as'")
+                return
+            text = f"{heard} -> {written}"
+        else:
+            text = self._dict_input.text().strip()
+            if not text:
+                return
+            if "->" in text:
+                heard, _, written = text.partition("->")
+                if not heard.strip() or not written.strip():
+                    self.show_toast("Use 'heard -> write as' with both sides filled")
+                    return
         self.db.add_dictionary_word(text, category="manual")
+        self.db._sync_dictionary_notes()  # human-readable mirror in %APPDATA%\Cadence
         self._dict_input.clear()
+        if hasattr(self, "_dict_heard_input"):
+            self._dict_heard_input.clear()
+            self._dict_write_input.clear()
         self.refresh_dictionary()
         self._on_dictionary_changed()
         self.show_toast(f"Saved to dictionary: {text}")
@@ -920,10 +1411,11 @@ class MainWindow(QMainWindow):
         query = self._dict_search.text().strip().lower() if hasattr(self, "_dict_search") else ""
         data = _starter_data()
         names = {
-            "ai_and_coding": "AI & coding",
-            "design_and_video": "Design & video",
-            "business_finance_india": "Business, startups & India finance",
-            "hinglish_and_phrases": "Hinglish & everyday phrases",
+            "ai_and_coding": "AI, coding, devops & cloud",
+            "design_and_video": "Design, UI/UX & video editing",
+            "business_finance_india": "Business, startups, marketing & India finance",
+            "hardware_and_apps": "Hardware, platforms & apps",
+            "hinglish_and_phrases": "Roman Hinglish lexicon & everyday phrases",
         }
         shown = 0
         for key, terms in data.get("terms", {}).items():
@@ -963,6 +1455,24 @@ class MainWindow(QMainWindow):
                         brain_matches += highlight_matches(term, query)[1]
         self._update_search_count(query, brain_matches, home=False)
 
+    def _style_meeting_viewers(self, mode=None) -> None:
+        for widget in (getattr(self, "_meeting_overview_edit", None), getattr(self, "_meeting_transcript_edit", None)):
+            if widget is not None:
+                style_meeting_viewer(widget, mode)
+        if getattr(self, "_meeting_overview_raw", "").strip():
+            self._show_meeting_overview(self._meeting_overview_raw)
+
+    def _show_meeting_overview(self, text: str) -> None:
+        from cadence.core.meeting_notes import overview_to_html
+        from cadence.ui.theme import meeting_viewer_colors
+
+        self._meeting_overview_raw = text or ""
+        _bg, fg, _border = meeting_viewer_colors()
+        body = overview_to_html(text)
+        self._meeting_overview_edit.setHtml(
+            f"<div style='color:{fg}; font-size:10.5pt; line-height:1.45'>{body}</div>"
+        )
+
     def _set_dict_tab(self, tab: str) -> None:
         self._dict_tab = tab
         for value, btn in self._dict_tab_buttons.items():
@@ -977,8 +1487,7 @@ class MainWindow(QMainWindow):
         self.refresh_dictionary()
 
     def refresh_dictionary(self) -> None:
-        if getattr(self, "_dict_tab", "mine") == "brain":
-            self._refresh_brain_list()
+        if not hasattr(self, "_dict_list"):
             return
         while self._dict_list.count() > 0:
             item = self._dict_list.takeAt(0)
@@ -1003,6 +1512,7 @@ class MainWindow(QMainWindow):
             self._dict_list.addWidget(row)
         self._dict_list.addStretch()
         self._update_search_count(query, match_count, home=False)
+        self._page_dirty["dictionary"] = False
 
     # ---- live shortcut recording (shared by this page and Settings) ----------
 
@@ -1755,6 +2265,14 @@ class SettingsDialog(QDialog):
         idx = self._asr_cloud_model.findData(s.get("asr_cloud_model", "whisper-large-v3"))
         self._asr_cloud_model.setCurrentIndex(max(idx, 0))
         al.addWidget(self._asr_cloud_model)
+        al.addWidget(QLabel("Language mode"))
+        self._asr_language = StyledComboBox()
+        self._asr_language.addItem("English + Hinglish (Auto)", "auto")
+        self._asr_language.addItem("English only", "en")
+        self._asr_language.addItem("Hinglish priority", "hi")
+        lang = s.get("asr_language", "auto") or "auto"
+        self._asr_language.setCurrentIndex(max(self._asr_language.findData(lang), 0))
+        al.addWidget(self._asr_language)
         hint = QLabel("Auto uses Groq Whisper (Hinglish + English) whenever a Groq key is saved. Local Parakeet is English-only and fully offline.")
         hint.setObjectName("DialogSubtitle")
         hint.setWordWrap(True)
@@ -1780,7 +2298,7 @@ class SettingsDialog(QDialog):
         self._llm_enabled = SmoothToggleSwitch(s.get("llm_enabled", "true").lower() == "true")
         ll.addWidget(self._toggle_row(
             "Clean up transcripts",
-            "Groq, then OpenRouter, then Gemini if a provider is rate-limited or offline.",
+            "Groq, then NVIDIA NIM, then OpenRouter, then Gemini if a provider is rate-limited or offline.",
             self._llm_enabled,
         ))
 
@@ -1796,7 +2314,18 @@ class SettingsDialog(QDialog):
         self._llm_api_key = self._key_field(s, "llm_api_key")
         ll.addWidget(self._llm_api_key)
 
-        ll.addWidget(QLabel("2. OpenRouter API key (fallback)"))
+        ll.addWidget(QLabel("2. NVIDIA NIM API key (nvapi-...)"))
+        self._nvidia_key = self._key_field(s, "nvidia_api_key")
+        ll.addWidget(self._nvidia_key)
+        ll.addWidget(QLabel("NVIDIA NIM model"))
+        self._nvidia_model = QLineEdit(s.get("nvidia_model", "nvidia/nemotron-3.5-lightning-30b-a3b"))
+        ll.addWidget(self._nvidia_model)
+        nvidia_note = QLabel("Free personal prototyping tier (~40 RPM). Skip for confidential client/financial notes.")
+        nvidia_note.setObjectName("DialogSubtitle")
+        nvidia_note.setWordWrap(True)
+        ll.addWidget(nvidia_note)
+
+        ll.addWidget(QLabel("3. OpenRouter API key (fallback)"))
         self._openrouter_key = self._key_field(s, "openrouter_api_key")
         ll.addWidget(self._openrouter_key)
         ll.addWidget(QLabel("OpenRouter model (openrouter/free auto-picks a working free model)"))
@@ -1814,7 +2343,7 @@ class SettingsDialog(QDialog):
         or_row.addWidget(refresh)
         ll.addLayout(or_row)
 
-        ll.addWidget(QLabel("3. Google Gemini API key (fallback)"))
+        ll.addWidget(QLabel("4. Google Gemini API key (fallback)"))
         self._gemini_key = self._key_field(s, "gemini_api_key")
         ll.addWidget(self._gemini_key)
         ll.addWidget(QLabel("Gemini model"))
@@ -1849,7 +2378,7 @@ class SettingsDialog(QDialog):
         self._engine_save_btn = save_btn
         for field in (
             self._parakeet_dir, self._parakeet_http, self._llm_base_url, self._llm_model,
-            self._llm_api_key, self._openrouter_key, self._gemini_key, self._gemini_model,
+            self._llm_api_key, self._nvidia_key, self._nvidia_model, self._openrouter_key, self._gemini_key, self._gemini_model,
         ):
             field.textChanged.connect(self._on_engine_field_changed)
         self._asr_provider.currentTextChanged.connect(self._on_engine_field_changed)
@@ -1857,6 +2386,7 @@ class SettingsDialog(QDialog):
         self._asr_cloud_model.currentTextChanged.connect(lambda _t: self._refresh_active_engine())
         self._refresh_active_engine()
         self._asr_cloud_model.currentTextChanged.connect(self._on_engine_field_changed)
+        self._asr_language.currentTextChanged.connect(self._on_engine_field_changed)
         self._openrouter_model.currentTextChanged.connect(self._on_engine_field_changed)
         self._llm_enabled.toggled.connect(self._on_engine_field_changed)
         self._auto_dict.toggled.connect(self._on_engine_field_changed)
@@ -1948,11 +2478,14 @@ class SettingsDialog(QDialog):
         self.db.set_setting("llm_base_url", self._llm_base_url.text().strip())
         self.db.set_setting("llm_model", self._llm_model.text().strip())
         self.db.set_setting("asr_cloud_model", self._asr_cloud_model.currentData() or "whisper-large-v3")
+        self.db.set_setting("asr_language", self._asr_language.currentData() or "auto")
         self.db.set_setting("openrouter_model", self._openrouter_model.currentText().strip() or "openrouter/free")
         self.db.set_setting("gemini_model", self._gemini_model.text().strip() or "gemini-2.5-flash")
+        self.db.set_setting("nvidia_model", self._nvidia_model.text().strip() or "nvidia/nemotron-3.5-lightning-30b-a3b")
         # NEVER overwrite a saved key with a blank/masked value — only write when typed
         for field, key in (
             (self._llm_api_key, "llm_api_key"),
+            (self._nvidia_key, "nvidia_api_key"),
             (self._openrouter_key, "openrouter_api_key"),
             (self._gemini_key, "gemini_api_key"),
         ):

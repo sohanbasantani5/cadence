@@ -14,7 +14,7 @@ if "QT_QPA_PLATFORM" not in sys.modules:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, Qt
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QWidget
 
 _app = QApplication.instance() or QApplication([])
 
@@ -144,6 +144,101 @@ class TestScreenshots(unittest.TestCase):
                     colours.add((c.red() // 16, c.green() // 16, c.blue() // 16))
             self.assertGreater(len(colours), 15, f"{name} looks blank/flat: {len(colours)} colour buckets")
             print(f"SHOT {name}: {path} {img.width()}x{img.height()} colours={len(colours)}")
+
+
+class TestV3Screenshots(unittest.TestCase):
+    def test_pill_meetings_and_brain_shots(self) -> None:
+        _setup_real_styling()
+        from cadence.ui.pill import FloatingPill
+
+        # --- Floating pill: recording + live preview ---
+        pill = FloatingPill()
+        pill.set_pill_mode("live_preview")
+        pill.set_state("recording", "Listening", "")
+        pill.set_preview_text("The pricing for the rollout is forty two thousand rupees per month")
+        pill.set_levels([0.2, 0.5, 0.9, 0.4, 0.7, 1.0, 0.6, 0.3, 0.8, 0.5, 0.4, 0.9, 0.3, 0.5, 0.7, 0.2])
+        pill.show(); _pump()
+        pill_path = _save(pill, "v3_pill_recording.png")
+        _save(pill, "v3_pill_recording_compact.png")
+        # Dark espresso capsule pixel away from buttons/wave
+        img = pill.grab().toImage()
+        rect = pill._pill_rect()
+        px = img.pixelColor(int(rect.left()) + 36, int(rect.center().y()))
+        self.assertEqual((px.red(), px.green(), px.blue()), (0x14, 0x12, 0x10))
+        pill.hide(); pill.deleteLater(); _pump()
+
+        proc = FloatingPill()
+        proc.hide(); proc.deleteLater(); _pump()
+        from PySide6.QtGui import QPainter, QColor
+        canvas = QWidget()
+        canvas.setFixedSize(200, 100)
+        canvas.setStyleSheet("background:#E8E2D8")
+        canvas.show(); _pump()
+        img = canvas.grab().toImage()
+        painter = QPainter(img)
+        proc2 = FloatingPill()
+        proc2.set_state("processing", "Transcribing", "")
+        proc2.show(); _pump()
+        painter.drawImage(40, 30, proc2.grab().toImage())
+        painter.end()
+        proc2.hide(); proc2.deleteLater(); _pump()
+        path = SHOT_DIR / "v3_pill_processing.png"
+        img.save(str(path), "PNG")
+        self.assertGreater(path.stat().st_size, 500)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "shots.db")
+            db.set_setting("user_name", "Sohan")
+            window = MainWindow(db, on_retry=lambda i: None, on_history_changed=lambda: None,
+                                on_dictionary_changed=lambda: None, on_open_window=lambda: None)
+            try:
+                window.resize(1280, 800); window.show(); _pump()
+                # --- Meetings empty state ---
+                window._switch_page(1); _pump()
+                _save(window, "v3_meetings_empty.png")
+                self.assertTrue(window._meeting_start_btn.isEnabled())
+                # --- Meetings with a sample meeting open (Overview) ---
+                mid = db.create_meeting("Sprint Planning Sync")
+                db.update_meeting(
+                    mid, status="completed", duration_sec=754,
+                    overview="## Executive Summary\nLaunched the beta pricing at 42,000 rupees per month.\n\n## Key Discussion Points\n- Beta scope locked\n- Rollout in June",
+                    transcript="[00:00] We agreed the beta price is forty two thousand rupees.\n\n[05:00] Priya will send the invoice by Friday.",
+                )
+                window.refresh_meetings(); _pump()
+                window._open_meeting(mid); _pump()
+                _save(window, "v3_meetings_overview.png")
+                window._switch_meeting_tab(1); _pump()
+                _save(window, "v3_meetings_transcript.png")
+
+                window._switch_page(2); _pump()
+                _save(window, "v3_dictionary.png")
+                self.assertNotIn("brain", window._dict_tab_buttons)
+                labels = [b.text() for b in window.findChildren(type(window._meeting_start_btn))]
+                self.assertFalse(any("Built-in Brain" in t for t in labels))
+
+                # --- Settings -> Engine & AI scrolled to the NVIDIA NIM field ---
+                dialog = SettingsDialog(db, window)
+                dialog.resize(1100, 750)
+                dialog.show(); _pump()
+                dialog._switch_settings_tab(1); _pump()
+                from PySide6.QtWidgets import QScrollArea as _QSA
+
+                for area in dialog._pages[1].findChildren(_QSA):
+                    area.ensureWidgetVisible(dialog._nvidia_key, 0, 90)
+                _pump()
+                _save(dialog, "v3_settings_engine_nvidia.png")
+                notes = [lbl.text() for lbl in dialog.findChildren(type(dialog._nvidia_key))]  # placeholder
+                from PySide6.QtWidgets import QLabel as _QL
+
+                texts = [l.text() for l in dialog.findChildren(_QL)]
+                self.assertIn(
+                    "Free personal prototyping tier (~40 RPM). Skip for confidential client/financial notes.",
+                    texts,
+                )
+                dialog.close(); _pump()
+            finally:
+                window.close(); _pump()
+        print(f"V3 SHOTS in {SHOT_DIR}: {sorted(p.name for p in SHOT_DIR.glob('v3_*.png'))}")
 
 
 if __name__ == "__main__":

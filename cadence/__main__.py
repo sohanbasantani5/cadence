@@ -361,6 +361,10 @@ def main() -> int:
         on_pill_edge=pill.move_to_edge,
     )
 
+    pill.cancel_clicked.connect(controller.cancel_recording)
+    pill.finish_clicked.connect(controller.stop_and_process)
+    pill.undo_clicked.connect(controller.undo_cancel)
+
     # --- Ask-before-saving new words (bottom-right, non-activating) ----------
     word_card = WordSuggestionCard(is_busy=lambda: controller.recorder.is_recording)
     word_card.accepted.connect(controller.accept_word)
