@@ -97,6 +97,20 @@ def _posix_player_cmd(wav_path: Path) -> list[str] | None:
     return None
 
 
+_SD_LOCK = threading.Lock()
+# Set at interpreter exit: a cue thread must never open a PortAudio stream during shutdown.
+_SHUTTING_DOWN = False
+
+
+def _mark_shutdown() -> None:
+    global _SHUTTING_DOWN
+    _SHUTTING_DOWN = True
+
+
+import atexit as _atexit  # noqa: E402
+_atexit.register(_mark_shutdown)
+
+
 def _play_cue(name: str, data: bytes, fallback: np.ndarray) -> None:
     if winsound is not None:
         try:
@@ -115,8 +129,12 @@ def _play_cue(name: str, data: bytes, fallback: np.ndarray) -> None:
             pass
     if sd is not None:
         def _fallback() -> None:
+            # PortAudio is not thread-safe: one sounddevice call at a time, and never during exit.
+            if _SHUTTING_DOWN:
+                return
             try:
-                sd.play(fallback, SAMPLE_RATE)
+                with _SD_LOCK:
+                    sd.play(fallback, SAMPLE_RATE)
                 sd.wait()
             except Exception:
                 pass
@@ -186,7 +204,8 @@ def stop_wav_file() -> None:
             pass
     if sd is not None:
         try:
-            sd.stop()
+            with _SD_LOCK:
+                sd.stop()
         except Exception:
             pass
 
@@ -228,7 +247,8 @@ def play_wav_file(audio_path: str | Path) -> bool:
                 frames = wf.readframes(wf.getnframes())
                 rate = wf.getframerate()
             data = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
-            sd.play(data, rate)
+            with _SD_LOCK:
+                sd.play(data, rate)
             with _LOCK:
                 _playing_path = str(path)
             _clear_playback_after(str(path), duration + 0.1)

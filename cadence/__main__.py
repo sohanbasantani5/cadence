@@ -25,8 +25,8 @@ from cadence.core.models import MODEL_REGISTRY, check_local_model_files, default
 from cadence.core.startup_registry import set_startup_enabled
 from cadence.ui.main_window import MainWindow
 from cadence.ui.onboarding import OnboardingWizard, can_continue, onboarding_required
-from cadence.ui.pill import FloatingPill
-from cadence.ui.theme import build_stylesheet
+from cadence.ui.pill import FloatingPill, WordSuggestionCard
+from cadence.ui.theme import apply_tooltip_palette, build_stylesheet
 from cadence.ui.tray import CadenceTray, create_cadence_icon
 
 
@@ -40,6 +40,9 @@ class UiBridge(QObject):
     open_window = Signal()
     engine_ready = Signal()
     toast = Signal(str)
+    word_suggestions = Signal(list)
+    preview_text = Signal(str, bool)
+    engine_changed = Signal(str)
 
 
 class SingleInstanceGuard:
@@ -262,10 +265,22 @@ def main() -> int:
     theme_mode = ThemeMode(theme_str)
     set_theme_mode(theme_mode)
     app.setStyleSheet(build_stylesheet(theme_mode))
+    apply_tooltip_palette(theme_mode)
 
     bridge = UiBridge()
     pill = FloatingPill()
     pill.set_pill_mode(settings.get("pill_mode", "dynamic"))
+    _saved = settings.get("pill_position", "")
+    if _saved.strip().lower() in ("bottom", "top", "left", "right"):
+        pill.move_to_edge(_saved.strip().lower())
+    elif _saved:
+        try:
+            _x, _y = (int(v) for v in _saved.split(","))
+            pill.set_saved_offset((_x, _y))
+        except ValueError:
+            pass
+    pill.position_dragged.connect(lambda off: db.set_setting("pill_position", f"{off[0]},{off[1]}"))
+    pill.edge_selected.connect(lambda edge: db.set_setting("pill_position", edge))
 
     # --- Window first (kept hidden until onboarding settles) ----------------
     window = MainWindow(
@@ -296,6 +311,8 @@ def main() -> int:
     bridge.open_window.connect(bring_to_front, Qt.ConnectionType.QueuedConnection)
     bridge.engine_ready.connect(window.update_engine_status, Qt.ConnectionType.QueuedConnection)
     bridge.toast.connect(window.show_toast, Qt.ConnectionType.QueuedConnection)
+    bridge.preview_text.connect(pill.set_preview_text, Qt.ConnectionType.QueuedConnection)
+    bridge.engine_changed.connect(window.update_engine_status, Qt.ConnectionType.QueuedConnection)
     app._cadence_pill = pill          # keep the pill alive for the app lifetime
     app._cadence_bridge = bridge      # keep signal connections alive
 
@@ -337,7 +354,20 @@ def main() -> int:
         on_sound_cues_changed=lambda enabled: None,
         on_engine_ready=bridge.engine_ready.emit,
         on_toast=bridge.toast.emit,
+        on_word_suggestions=bridge.word_suggestions.emit,
+        on_preview_text=lambda text, hint=False: bridge.preview_text.emit(text, hint),
+        on_engine_changed=bridge.engine_changed.emit,
+        on_pill_reset=pill.reset_position,
+        on_pill_edge=pill.move_to_edge,
     )
+
+    # --- Ask-before-saving new words (bottom-right, non-activating) ----------
+    word_card = WordSuggestionCard(is_busy=lambda: controller.recorder.is_recording)
+    word_card.accepted.connect(controller.accept_word)
+    word_card.skipped.connect(controller.skip_word)
+    bridge.word_suggestions.connect(word_card.enqueue, Qt.ConnectionType.QueuedConnection)
+    window.theme_changed.connect(lambda mode: word_card.update())
+    app._cadence_word_card = word_card
 
     window._bind_controller(controller)
     window.engine_ready.connect(

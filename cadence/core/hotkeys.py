@@ -128,6 +128,81 @@ def parse_hotkey(spec: str) -> HotkeyBinding | None:
     return HotkeyBinding(modifiers=frozenset(mods), trigger_vk=trigger_vk, raw=spec.lower())
 
 
+# ----------------------------------------------------------------------
+# Shortcut validation (used by the shortcut recorder buttons)
+# ----------------------------------------------------------------------
+
+# (settings key, label) in display order
+SHORTCUT_ACTIONS: tuple[tuple[str, str], ...] = (
+    ("hotkey_hold", "Hold to talk"),
+    ("hotkey_toggle", "Toggle dictation"),
+    ("hotkey_cancel", "Cancel"),
+    ("hotkey_copy_last", "Copy last transcript"),
+    ("hotkey_open_app", "Open Cadence"),
+)
+SHORTCUT_LABELS: dict[str, str] = dict(SHORTCUT_ACTIONS)
+
+# The global hook swallows a matched combination, so these would break everyday typing,
+# copy/paste or the OS if Cadence took them over.
+RESERVED_SHORTCUTS = frozenset({
+    "ctrl+c", "ctrl+v", "ctrl+x", "ctrl+z", "ctrl+y", "ctrl+a", "ctrl+s",
+    "alt+f4", "alt+tab", "ctrl+alt+delete", "win+l", "win+d", "win+e", "win+r",
+})
+
+_MOD_ORDER = ("ctrl", "alt", "shift", "win")
+
+
+def normalize_shortcut(spec: str) -> str | None:
+    """Canonical form: lowercase, modifiers in ctrl/alt/shift/win order, then one key."""
+    binding = parse_hotkey(spec)
+    if binding is None:
+        return None
+    key = ""
+    for part in (p.strip().lower() for p in spec.split("+") if p.strip()):
+        if part not in MODIFIER_CANONICAL:
+            key = "esc" if part == "escape" else part
+    mods = [m for m in _MOD_ORDER if m in binding.modifiers]
+    return "+".join([*mods, key] if key else mods)
+
+
+def validate_shortcut(action: str, spec: str, others: dict[str, str]) -> str | None:
+    """Return a user-facing reason the shortcut can't be used, or None when it is fine.
+
+    ``action`` is the settings key being edited; ``others`` maps every settings key to its
+    current shortcut (the edited action is ignored when checking for conflicts).
+    """
+    norm = normalize_shortcut(spec)
+    binding = parse_hotkey(norm) if norm else None
+    if binding is None:
+        return "That key can't be used as a shortcut."
+    if binding.trigger_vk is None:
+        return "Add a regular key (like Space or 2) to the combination."
+    if not binding.modifiers and action != "hotkey_cancel":
+        return "Add a modifier (Ctrl, Shift, Alt or Win) so normal typing isn't affected."
+    if norm in RESERVED_SHORTCUTS:
+        return "That combination is reserved by Windows or common apps."
+    for other_action, other_spec in others.items():
+        if other_action == action or other_action not in SHORTCUT_LABELS:
+            continue
+        if normalize_shortcut(other_spec or "") == norm:
+            return f"Already used for \u201c{SHORTCUT_LABELS[other_action]}\u201d."
+    return None
+
+
+def vk_to_key_name(vk: int) -> str | None:
+    """Reverse VK_MAP for a non-modifier key (native Windows virtual-key code -> name)."""
+    for name in ("esc", "space", "tab", "enter", "backspace", "capslock", "`"):
+        if VK_MAP[name] == vk:
+            return name
+    if 0x30 <= vk <= 0x39:
+        return str(vk - 0x30)
+    if 0x41 <= vk <= 0x5A:
+        return chr(ord("a") + vk - 0x41)
+    if 0x70 <= vk <= 0x7B:
+        return f"f{vk - 0x6F}"
+    return None
+
+
 def _pynput_key_to_vk(key) -> int | None:
     """Map a pynput Key / KeyCode on macOS or Linux into our unified VK_MAP codes."""
     name = getattr(key, "name", None)
@@ -190,11 +265,11 @@ class GlobalHotkeyManager:
 
         self._lock = threading.RLock()
         self._bindings: dict[str, HotkeyBinding | None] = {
-            "hold": parse_hotkey("alt+1"),
+            "hold": parse_hotkey("ctrl+shift+space"),
             "toggle": parse_hotkey("ctrl+2"),
             "cancel": parse_hotkey("esc"),
-            "copy_last": parse_hotkey("alt+3"),
-            "open_app": parse_hotkey("alt+shift+c"),
+            "copy_last": parse_hotkey("ctrl+shift+f9"),
+            "open_app": parse_hotkey("ctrl+shift+f10"),
         }
         self._active_mods: set[str] = set()
         self._hold_active = False
@@ -205,6 +280,19 @@ class GlobalHotkeyManager:
         self._thread_id: int = 0
         self._pynput_listener = None
         self._running = False
+        self._suspended = False
+
+    def set_suspended(self, suspended: bool) -> None:
+        """Pause dispatch while a shortcut recorder captures keys (capture must not trigger dictation)."""
+        with self._lock:
+            self._suspended = bool(suspended)
+            if suspended:
+                self._active_mods.clear()
+                self._hold_active = False
+
+    def is_suspended(self) -> bool:
+        with self._lock:
+            return self._suspended
 
     def update_bindings(self, mapping: dict[str, str]) -> None:
         with self._lock:
@@ -341,6 +429,8 @@ class GlobalHotkeyManager:
 
     def _handle_key_event(self, vk: int, *, is_down: bool, is_up: bool) -> bool:
         with self._lock:
+            if self._suspended:
+                return False
             mod = VK_TO_MODIFIER.get(vk)
             now = time.monotonic()
             if is_down:

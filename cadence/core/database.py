@@ -13,6 +13,50 @@ from typing import Iterable, Iterator
 from cadence.config import DEFAULT_SETTINGS, get_db_path
 
 
+_STARTER_CACHE: dict | None = None
+
+
+def _starter_data() -> dict:
+    """Built-in "Cadence Brain" data from cadence/data/starter_dictionary.json (cached)."""
+    global _STARTER_CACHE
+    if _STARTER_CACHE is None:
+        import json
+        import sys
+
+        # The package folder works both from source and inside the PyInstaller bundle
+        # (--add-data lands it at _internal/cadence/data).
+        candidates = [
+            Path(__file__).resolve().parents[1] / "data" / "starter_dictionary.json",
+            Path(getattr(sys, "_MEIPASS", "")) / "cadence" / "data" / "starter_dictionary.json",
+        ]
+        _STARTER_CACHE = {"terms": {}, "phonetic_corrections": {}}
+        for path in candidates:
+            if path.is_file():
+                try:
+                    _STARTER_CACHE = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pass
+                break
+    return _STARTER_CACHE
+
+
+def starter_terms() -> list[str]:
+    """All built-in terms (250+), in group order."""
+    return [t for group in _starter_data().get("terms", {}).values() for t in group]
+
+
+def starter_priority_terms() -> list[str]:
+    """The most valuable built-in terms, put into the Whisper hint first (brand + tech + Hinglish)."""
+    terms = _starter_data().get("terms", {})
+    order = ("ai_and_coding", "design_and_video", "business_finance_india", "hinglish_and_phrases")
+    return [t for key in order for t in terms.get(key, [])]
+
+
+def starter_corrections() -> dict[str, str]:
+    """Built-in phonetic repairs applied to transcripts (heard -> corrected)."""
+    return dict(_starter_data().get("phonetic_corrections", {}))
+
+
 @dataclass
 class TranscriptionEntry:
     id: int
@@ -129,6 +173,37 @@ class Database:
                     "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
                     (key, value),
                 )
+            # One-time: move shortcuts still at an *earlier shipped default* to the current
+            # defaults. Alt blurs the chat box via menu bars; Win opens Start / switches virtual
+            # desktops; Ctrl+3 and Ctrl+Shift+C are Chrome's. Any value the user chose themselves
+            # (anything not in these old-default lists) is left alone.
+            if conn.execute("SELECT 1 FROM settings WHERE key = 'shortcut_defaults_v3'").fetchone() is None:
+                for key, old_defaults in (
+                    ("hotkey_hold", ("alt+1", "ctrl+win")),
+                    ("hotkey_copy_last", ("alt+3", "ctrl+3")),
+                    ("hotkey_open_app", ("alt+shift+c", "ctrl+shift+c")),
+                ):
+                    conn.execute(
+                        f"UPDATE settings SET value = ? WHERE key = ? AND value IN ({','.join('?' * len(old_defaults))})",
+                        (DEFAULT_SETTINGS[key], key, *old_defaults),
+                    )
+                conn.execute("INSERT INTO settings (key, value) VALUES ('shortcut_defaults_v3', 'true')")
+            # One-time: large-v3 is the recommended Groq model (better on slow speech, Indian
+            # English, Hinglish). The old default was turbo; turbo stays selectable in Settings.
+            if conn.execute("SELECT 1 FROM settings WHERE key = 'asr_large_v3_default'").fetchone() is None:
+                conn.execute(
+                    "UPDATE settings SET value = 'whisper-large-v3' WHERE key = 'asr_cloud_model' AND value = 'whisper-large-v3-turbo'"
+                )
+                conn.execute("INSERT INTO settings (key, value) VALUES ('asr_large_v3_default', 'true')")
+            # "Static bar" pill mode was removed: fall back to Wave Only.
+            conn.execute("UPDATE settings SET value = 'dynamic' WHERE key = 'pill_mode' AND value NOT IN ('dynamic', 'live_preview')")
+            # One-time: the old default was local-only Parakeet. Groq Whisper is now tried
+            # first whenever a Groq key exists ("auto"); Local-only stays selectable.
+            if conn.execute("SELECT 1 FROM settings WHERE key = 'asr_auto_v1'").fetchone() is None:
+                conn.execute(
+                    "UPDATE settings SET value = 'auto' WHERE key = 'asr_provider' AND value IN ('parakeet_onnx', 'cloud_openai')"
+                )
+                conn.execute("INSERT INTO settings (key, value) VALUES ('asr_auto_v1', 'true')")
             for word in ("Sohan Basantani", "Sohan", "Claude Code", "Codex"):
                 conn.execute(
                     "INSERT OR IGNORE INTO dictionary (word, category, created_at) VALUES (?, 'manual', ?)",
@@ -357,26 +432,37 @@ class Database:
             return LifetimeStats(total_words, avg_wpm, day_streak, date_str)
 
     def recalculate_lifetime_stats(self) -> LifetimeStats:
-        """Full recalculation from all completed transcriptions (useful after purge or manual fix)."""
+        """Full recalculation from all completed transcriptions (useful after purge or manual fix).
+
+        Counts every finished dictation with text — both ``completed`` (LLM-cleaned)
+        and ``raw_only`` (local Parakeet / Groq raw, no LLM cleanup) — never
+        cancelled/failed/processing. When no rows remain (e.g. after the 48h purge)
+        the stored lifetime counters are preserved instead of being zeroed.
+        """
         with self._lock, self._connect() as conn:
             # Compute word_count from text fields since it's not a stored column
             rows = conn.execute(
                 """
-                SELECT 
+                SELECT
                     duration_ms,
                     created_at,
                     COALESCE(NULLIF(clean_text, ''), NULLIF(raw_text, '')) as text_content
-                FROM transcriptions 
-                WHERE status = 'completed' AND duration_ms > 0 
+                FROM transcriptions
+                WHERE status IN ('completed', 'raw_only') AND duration_ms > 0
                   AND (clean_text != '' OR raw_text != '')
                 ORDER BY created_at ASC
                 """
             ).fetchall()
 
             if not rows:
-                conn.execute(
-                    "UPDATE lifetime_stats SET total_words = 0, avg_wpm = 0.0, day_streak = 0, last_dictation_date = '' WHERE id = 1"
-                )
+                stored = conn.execute(
+                    "SELECT total_words, avg_wpm, day_streak, last_dictation_date FROM lifetime_stats WHERE id = 1"
+                ).fetchone()
+                if stored:
+                    return LifetimeStats(
+                        int(stored["total_words"]), float(stored["avg_wpm"]),
+                        int(stored["day_streak"]), str(stored["last_dictation_date"]),
+                    )
                 return LifetimeStats(0, 0.0, 0, "")
 
             total_words = 0
@@ -454,6 +540,28 @@ class Database:
                 added.append(" ".join(w.strip().split()))
         return added
 
+    @property
+    def notes_path(self) -> Path:
+        r"""Human-readable mirror of confirmed words (%APPDATA%\Cadence\dictionary_notes.txt)."""
+        return self.db_path.parent / "dictionary_notes.txt"
+
+    def confirm_learned_word(self, word: str, heard: str = "") -> list[str]:
+        """Save a user-confirmed word; if corrected from `heard`, also save `heard -> word`."""
+        word = " ".join(word.strip().split())
+        heard = " ".join(heard.strip().split())
+        if len(word) < 2:
+            return []
+        entries = [word]
+        if heard and heard.lower() != word.lower():
+            entries.insert(0, f"{heard} -> {word}")
+        saved = [e for e in entries if self.add_dictionary_word(e, category="auto")]
+        if saved:
+            stamp = time.strftime("%Y-%m-%d %H:%M")
+            with self.notes_path.open("a", encoding="utf-8") as fh:
+                for entry in saved:
+                    fh.write(f"{stamp}  {entry}\n")
+        return saved
+
     def list_dictionary(
         self,
         category: str | None = None,
@@ -487,6 +595,60 @@ class Database:
 
     def get_dictionary_words_list(self) -> list[str]:
         return [item.word for item in self.list_dictionary()]
+
+    def get_asr_hint_terms(self) -> list[str]:
+        """User dictionary first, then built-in Cadence Brain terms (deduplicated).
+
+        Used for the cleanup prompt and the Whisper hint. The built-in list is never
+        written to the user's dictionary table.
+        """
+        seen: set[str] = set()
+        out: list[str] = []
+        for term in [*self.get_dictionary_words_list(), *starter_terms()]:
+            key = term.strip().lower()
+            if key and key not in seen:
+                seen.add(key)
+                out.append(term.strip())
+        return out
+
+    def _sync_dictionary_notes(self) -> None:
+        """Rewrite the human-readable mirror from the live table (old names disappear)."""
+        words = [item.word for item in self.list_dictionary()]
+        try:
+            self.notes_path.write_text(
+                "".join(f"{w}\n" for w in words), encoding="utf-8"
+            )
+        except Exception:  # noqa: BLE001 - the DB is authoritative; notes are a mirror
+            pass
+
+    def update_dictionary_word(self, word_id: int, new_word: str) -> str | None:
+        """Rename a dictionary entry. Returns an error string, or None on success.
+
+        Updates the DB row and the ``dictionary_notes.txt`` mirror immediately so
+        the cleaner/ASR hints (which read ``list_dictionary``) see the new word.
+        """
+        cleaned = " ".join((new_word or "").strip().split())
+        if not cleaned or len(cleaned) < 2:
+            return "Word must be at least 2 characters."
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT word FROM dictionary WHERE id = ?", (int(word_id),)
+            ).fetchone()
+            if row is None:
+                return "That word no longer exists."
+            if str(row["word"]).lower() == cleaned.lower():
+                return None  # unchanged (case-only or identical)
+            clash = conn.execute(
+                "SELECT id FROM dictionary WHERE word = ? COLLATE NOCASE AND id != ?",
+                (cleaned, int(word_id)),
+            ).fetchone()
+            if clash is not None:
+                return "That word is already in your dictionary."
+            conn.execute(
+                "UPDATE dictionary SET word = ? WHERE id = ?", (cleaned, int(word_id))
+            )
+        self._sync_dictionary_notes()
+        return None
 
     def delete_dictionary_word(self, word_id: int) -> None:
         with self._lock, self._connect() as conn:

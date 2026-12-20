@@ -6,8 +6,6 @@ provider in use, and gracefully reports CPU on machines without an NVIDIA GPU.
 
 from __future__ import annotations
 
-import shutil
-import subprocess
 from typing import Iterable, Sequence
 
 # Populated by the transcriber once the Parakeet session reports its providers.
@@ -39,35 +37,10 @@ def cuda_is_active() -> bool:
 def gpu_ready() -> bool:
     """Whether the local engine can be presented as 'GPU Ready'.
 
-    Prefers the provider actually recorded by the warmed-up model. Before
-    warmup completes, falls back to ONNX Runtime's available providers and an
-    ``nvidia-smi`` probe so the label is useful immediately and never stuck on
-    a fake hardware name.
+    Only a loaded model's recorded providers count. Importing ``onnxruntime`` just to ask
+    cost ~0.6 s on the UI thread at startup, and the slim CPU build never has CUDA.
     """
-    if _recorded_providers is not None:
-        return cuda_is_active()
-
-    try:
-        import onnxruntime
-
-        if "CUDAExecutionProvider" in onnxruntime.get_available_providers():
-            return True
-    except Exception:
-        pass
-
-    if shutil.which("nvidia-smi"):
-        try:
-            probe = subprocess.run(
-                ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-                capture_output=True,
-                text=True,
-                timeout=3,
-            )
-            if probe.returncode == 0 and probe.stdout.strip():
-                return True
-        except Exception:
-            pass
-    return False
+    return cuda_is_active()
 
 
 def readiness_label() -> str:

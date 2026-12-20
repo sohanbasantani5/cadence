@@ -31,6 +31,10 @@ _app = QApplication.instance() or QApplication([])
 
 from cadence.config import ThemeMode
 from cadence.core import sounds
+
+# Cue playback in this module must never open a real PortAudio stream: stub the device layer
+# for the whole test process so background cue threads can't race teardown.
+sounds.sd = MagicMock()
 from cadence.core.controller import CadenceController
 from cadence.core.injector import classify_browser_focus
 from cadence.core.database import Database
@@ -243,6 +247,13 @@ class TestToast(unittest.TestCase):
 
 
 class TestSoundCuePlayback(unittest.TestCase):
+    def setUp(self) -> None:
+        # Never open a real PortAudio output stream from a test: the cue fallback thread
+        # would otherwise race process teardown.
+        stub = patch.object(sounds, "sd", MagicMock())
+        stub.start()
+        self.addCleanup(stub.stop)
+
     def test_module_chimes_are_played_from_persistent_bytes(self) -> None:
         fake = MagicMock()
         with patch.object(sounds, "winsound", fake, create=True):
@@ -462,15 +473,15 @@ class TestSettingsNavigation(unittest.TestCase):
 class TestScrollbarVisibility(unittest.TestCase):
     def test_vertical_scrollbar_is_ten_pixels_and_themed(self) -> None:
         for mode, handle, hover in (
-            (ThemeMode.WARM_CREAM, "#C5BFB2", "#9A9386"),
-            (ThemeMode.WARM_ESPRESSO, "#4A4A54", "#6A6A76"),
+            (ThemeMode.WARM_CREAM, "#C2B9AE", "#8F8579"),
+            (ThemeMode.WARM_ESPRESSO, "#5A524B", "#7A7067"),
         ):
             qss = build_stylesheet(mode)
             bar = qss.split("QScrollBar:vertical {", 1)[1].split("}", 1)[0]
-            self.assertIn("width: 10px", bar)
-            self.assertIn("padding: 2px", bar)
+            self.assertIn("width: 6px", bar)
+            self.assertIn("background: transparent", bar)
             thumb = qss.split("QScrollBar::handle:vertical {", 1)[1].split("}", 1)[0]
-            self.assertIn("min-height: 36px", thumb)
+            self.assertIn("min-height: 44px", thumb)
             self.assertIn(handle, thumb)
             hover_block = qss.split("QScrollBar::handle:vertical:hover {", 1)[1].split("}", 1)[0]
             self.assertIn(hover, hover_block)

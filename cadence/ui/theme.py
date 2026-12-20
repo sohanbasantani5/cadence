@@ -7,6 +7,26 @@ from dataclasses import replace
 from cadence.config import THEME, ThemeMode, ui_font_family
 
 
+def tooltip_colors(theme_mode: ThemeMode) -> tuple[str, str]:
+    """(background, text): inverted against the theme so tooltips always have strong contrast."""
+    if theme_mode == ThemeMode.WARM_ESPRESSO:
+        return "#FAF8F5", "#1C1917"
+    return "#1C1917", "#FAF8F5"
+
+
+def apply_tooltip_palette(theme_mode: ThemeMode) -> None:
+    """Set the application ToolTip palette too, so a tooltip is readable even if QSS is skipped."""
+    from PySide6.QtGui import QColor, QPalette
+    from PySide6.QtWidgets import QToolTip
+
+    bg, fg = tooltip_colors(theme_mode)
+    palette = QToolTip.palette()
+    for role, color in ((QPalette.ColorRole.ToolTipBase, bg), (QPalette.ColorRole.ToolTipText, fg),
+                        (QPalette.ColorRole.Window, bg), (QPalette.ColorRole.WindowText, fg)):
+        palette.setColor(role, QColor(color))
+    QToolTip.setPalette(palette)
+
+
 def build_stylesheet(theme_mode: ThemeMode = ThemeMode.WARM_CREAM) -> str:
     """Build QSS for the specified theme mode."""
     if theme_mode == ThemeMode.WARM_ESPRESSO:
@@ -20,11 +40,13 @@ def build_stylesheet(theme_mode: ThemeMode = ThemeMode.WARM_CREAM) -> str:
     font_stack = f'"{family}", "Plus Jakarta Sans", "Inter", "Segoe UI", sans-serif'
     t = replace(base, font_ui=font_stack, font_display=font_stack, font_body=font_stack)
 
-    # Clearly visible scrollbar thumb in both themes.
+    # Scrollbar thumb colours (track itself is fully transparent — see sub-control rules below).
     if theme_mode == ThemeMode.WARM_ESPRESSO:
-        scroll_handle, scroll_hover = "#4A4A54", "#6A6A76"
+        scroll_handle, scroll_hover = "#5A524B", "#7A7067"
     else:
-        scroll_handle, scroll_hover = "#C5BFB2", "#9A9386"
+        scroll_handle, scroll_hover = "#C2B9AE", "#8F8579"
+
+    tip_bg, tip_fg = tooltip_colors(theme_mode)
 
     return f"""
     * {{
@@ -151,6 +173,16 @@ def build_stylesheet(theme_mode: ThemeMode = ThemeMode.WARM_CREAM) -> str:
         color: {t.text_primary};
     }}
 
+    QLabel#ActiveEngineLabel {{
+        background-color: {t.accent_subtle};
+        border: 1px solid {t.border};
+        border-radius: 10px;
+        padding: 10px 12px;
+        font-size: 13px;
+        font-weight: 600;
+        color: {t.text_primary};
+    }}
+
     QLabel#EngineStatusLabel {{
         font-size: 13px;
         color: {t.success};
@@ -213,7 +245,7 @@ def build_stylesheet(theme_mode: ThemeMode = ThemeMode.WARM_CREAM) -> str:
     QFrame#FeedRow {{
         background-color: transparent;
         border: none;
-        border-radius: 10px;
+        border-radius: 0px;
     }}
 
     QFrame#FeedRow:hover {{
@@ -262,16 +294,44 @@ def build_stylesheet(theme_mode: ThemeMode = ThemeMode.WARM_CREAM) -> str:
     }}
 
     QComboBox::drop-down {{
+        subcontrol-origin: padding;
+        subcontrol-position: top right;
+        width: 40px;
         border: none;
-        width: 28px;
+        background: transparent;
     }}
 
+    QComboBox::down-arrow {{
+        image: none;
+        width: 0px;
+        height: 0px;
+    }}
+
+    /* Popup list: Cadence highlight only. No default Windows blue bar or outline. */
     QComboBox QAbstractItemView {{
         background-color: {t.surface};
+        color: {t.text_primary};
         border: 1px solid {t.border_strong};
-        selection-background-color: {t.surface_active};
+        border-radius: 10px;
+        padding: 6px;
+        outline: none;
+        selection-background-color: {t.accent_subtle};
         selection-color: {t.text_primary};
-        padding: 4px;
+    }}
+
+    QComboBox QAbstractItemView::item {{
+        min-height: 30px;
+        padding: 6px 10px;
+        border: none;
+        border-radius: 6px;
+        background: transparent;
+    }}
+
+    QComboBox QAbstractItemView::item:hover,
+    QComboBox QAbstractItemView::item:selected {{
+        background-color: {t.accent_subtle};
+        color: {t.text_primary};
+        border: none;
     }}
 
     QPushButton#PrimaryButton {{
@@ -470,24 +530,73 @@ def build_stylesheet(theme_mode: ThemeMode = ThemeMode.WARM_CREAM) -> str:
     }}
 
     QScrollBar:vertical {{
-        padding: 2px;
         background: transparent;
-        width: 10px;
-        margin: 2px;
+        width: 6px;
+        margin: 4px 2px 4px 0px;
+        border: none;
     }}
 
     QScrollBar::handle:vertical {{
         background: {scroll_handle};
-        border-radius: 4px;
-        min-height: 36px;
+        border-radius: 3px;
+        min-height: 44px;
     }}
 
     QScrollBar::handle:vertical:hover {{
         background: {scroll_hover};
     }}
 
+    QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+        background: none;
+    }}
+
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
         height: 0px;
+        width: 0px;
+        border: none;
+        background: none;
+    }}
+
+    QScrollBar::up-arrow:vertical, QScrollBar::down-arrow:vertical {{
+        width: 0px;
+        height: 0px;
+        background: none;
+        border: none;
+    }}
+
+    QScrollBar:horizontal {{
+        background: transparent;
+        height: 6px;
+        margin: 0px 4px 2px 4px;
+        border: none;
+    }}
+
+    QScrollBar::handle:horizontal {{
+        background: {scroll_handle};
+        border-radius: 3px;
+        min-width: 44px;
+    }}
+
+    QScrollBar::handle:horizontal:hover {{
+        background: {scroll_hover};
+    }}
+
+    QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
+        background: none;
+    }}
+
+    QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+        width: 0px;
+        height: 0px;
+        border: none;
+        background: none;
+    }}
+
+    QScrollBar::left-arrow:horizontal, QScrollBar::right-arrow:horizontal {{
+        width: 0px;
+        height: 0px;
+        background: none;
+        border: none;
     }}
 
     /* Settings modal specific */
@@ -565,20 +674,85 @@ def build_stylesheet(theme_mode: ThemeMode = ThemeMode.WARM_CREAM) -> str:
     QLabel#ModelBadge[grade="B+"] {{ background-color: {t.warning_subtle}; color: {t.warning}; }}
     QLabel#ModelBadge[grade="B"] {{ background-color: {t.accent_subtle}; color: {t.accent}; }}
 
+    /* Onboarding Step 2 model cards: themed frame, no native blue selection/focus */
+    QFrame#OnboardingModelCard {{
+        background-color: {t.surface};
+        border: 1px solid {t.border};
+        border-radius: 14px;
+        outline: none;
+        selection-background-color: {t.accent_subtle};
+        selection-color: {t.text_primary};
+    }}
+
+    QFrame#OnboardingModelCard:hover {{
+        border: 1px solid {t.border_strong};
+        background-color: {t.surface_hover};
+    }}
+
+    QFrame#OnboardingModelCard[selected="true"] {{
+        border: 2px solid {t.accent};
+        background-color: {t.accent_subtle};
+    }}
+
+    QFrame#OnboardingModelCard QLabel {{
+        background: transparent;
+        border: none;
+    }}
+
+    QLabel#ModelBadge[grade="installed"] {{ background-color: {t.success_subtle}; color: {t.success}; }}
+
+    QDialog#OnboardingWizard {{
+        selection-background-color: {t.accent_subtle};
+        selection-color: {t.text_primary};
+    }}
+
+    /* Settings toggle rows: rounded card, bold title, muted description */
+    QFrame#ToggleRow {{
+        background-color: {t.surface};
+        border: 1px solid {t.border};
+        border-radius: 12px;
+    }}
+
+    QLabel#ToggleTitle {{
+        font-size: 13.5px;
+        font-weight: 600;
+        color: {t.text_primary};
+    }}
+
+    QLabel#ToggleDesc {{
+        font-size: 12px;
+        color: {t.text_secondary};
+    }}
+
+    /* Tooltips: inverted against the theme (dark chip on Cream, light chip on Espresso) */
+    QToolTip {{
+        background-color: {tip_bg};
+        color: {tip_fg};
+        border: 1px solid {tip_bg};
+        border-radius: 6px;
+        padding: 4px 8px;
+        font-size: 12px;
+        font-weight: 500;
+    }}
+
     /* Home feed row */
+    QFrame#FeedDivider {{
+        background-color: {t.border};
+        border: none;
+        min-height: 1px;
+        max-height: 1px;
+    }}
+
     QLabel#FeedMeta {{
-        font-size: 11.5px;
-        color: {t.text_muted};
+        font-size: 12px;
+        font-weight: 600;
+        color: {t.text_secondary};
         font-family: {t.font_mono};
     }}
 
-    QLabel#FeedAppTag {{
-        font-size: 10.5px;
+    QLabel#FeedDay {{
+        font-size: 11px;
         color: {t.text_muted};
-        background-color: {t.canvas};
-        border: 1px solid {t.border};
-        border-radius: 4px;
-        padding: 1px 6px;
     }}
 
     QLabel#FeedBody {{
@@ -602,18 +776,11 @@ def build_stylesheet(theme_mode: ThemeMode = ThemeMode.WARM_CREAM) -> str:
         font-family: {t.font_ui};
     }}
 
+    /* FeedActionBtn paints its own vector glyph + round hover chip (FeedIconButton) */
     QPushButton#FeedActionBtn {{
-        background-color: transparent;
-        border: 1px solid transparent;
-        border-radius: 14px;
-        color: {t.text_secondary};
+        background: transparent;
+        border: none;
         padding: 0;
-    }}
-
-    QPushButton#FeedActionBtn:hover {{
-        background-color: {t.surface_active};
-        border: 1px solid {t.border};
-        color: {t.text_primary};
     }}
 
     /* Stat card */

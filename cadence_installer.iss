@@ -4,7 +4,7 @@
 ; %APPDATA%\Cadence\ (models, 48h history, dictionary, llm_api_key).
 
 #define MyAppName "Cadence"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "2.1.0"
 #define MyAppPublisher "Cadence"
 #define MyAppExeName "Cadence.exe"
 #define MyAppIcon "cadence\assets\cadence.ico"
@@ -49,7 +49,7 @@ Name: "launchapp"; Description: "Launch Cadence after installation"; GroupDescri
 
 [Files]
 ; Whole PyInstaller one-folder output, including Satoshi fonts, mascot ICO/PNG
-; and the bundled CUDA runtime DLLs. No user data is copied or modified.
+; and the CPU onnxruntime. No user data is copied or modified.
 Source: "dist\Cadence\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]

@@ -153,8 +153,9 @@ class TestLatencyHelpers(unittest.TestCase):
             }
             transcriber = Transcriber()
             with patch.dict(sys.modules, {"onnx_asr": fake_module}):
+                # 0.5 s clip: above the 0.25 s minimum for a single-word utterance.
                 text = transcriber.transcribe_samples(
-                    np.zeros(1600, dtype=np.float32), 16000, settings
+                    (np.sin(np.arange(8000) * 0.05) * 0.2).astype(np.float32), 16000, settings
                 )
             self.assertEqual(text, "hello from ram")
             args = fake_model.recognize.call_args

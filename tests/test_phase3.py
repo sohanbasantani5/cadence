@@ -74,65 +74,37 @@ class TestDeleteModel(unittest.TestCase):
             self.assertFalse(target.exists(), "model directory should be gone from disk")
 
 
-class _FakeResponse:
-    status_code = 200
-    headers = {"content-length": "20"}
-
-    def __init__(self, flag: dict) -> None:
-        self._flag = flag
-
-    def raise_for_status(self) -> None:
-        return None
-
-    def iter_bytes(self, chunk_size: int = 0):
-        yield b"x" * 10
-        self._flag["cancel"] = True  # request cancellation mid-stream
-        yield b"x" * 10
-
-
-class _FakeStream:
-    def __init__(self, flag: dict) -> None:
-        self._flag = flag
-
-    def __enter__(self) -> _FakeResponse:
-        return _FakeResponse(self._flag)
-
-    def __exit__(self, *exc) -> None:
-        return None
-
-
-class _FakeClient:
-    def __init__(self, flag: dict) -> None:
-        self._flag = flag
-
-    def __enter__(self) -> "_FakeClient":
-        return self
-
-    def __exit__(self, *exc) -> None:
-        return None
-
-    def stream(self, *args, **kwargs) -> _FakeStream:
-        return _FakeStream(self._flag)
-
-
 class TestDownloadCancellation(unittest.TestCase):
     def test_download_model_cancellation_stops_cleanly(self) -> None:
-        from cadence.core import models
+        import httpx
+
+        from cadence.core import downloader, models
 
         spec = MODEL_REGISTRY["whisper_small_en"]
         flag = {"cancel": False}
+        body = b"x" * (downloader.BLOCK * 2 + 5)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            flag["cancel"] = True  # user presses Cancel as soon as the transfer starts
+            start = int(request.headers["range"].split("=")[1].split("-")[0])
+            end = min(len(body) - 1, int(request.headers["range"].split("-")[1] or len(body) - 1))
+            return httpx.Response(
+                206,
+                content=body[start : end + 1],
+                headers={"content-range": f"bytes {start}-{end}/{len(body)}"},
+            )
+
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "m"
-            with patch.object(models.httpx, "stream", side_effect=OSError("offline")), patch.object(
-                models.httpx, "Client", side_effect=lambda *a, **k: _FakeClient(flag)
-            ):
-                ok, msg = models.download_model(
-                    spec, cancel=lambda: flag["cancel"], dest_dir=target
-                )
+            client = downloader.make_client(httpx.MockTransport(handler))
+            ok, msg = models.download_model(
+                spec, cancel=lambda: flag["cancel"], dest_dir=target, client=client
+            )
             self.assertFalse(ok)
             self.assertIn("cancel", msg.lower())
-            # partial .tmp files must be cleaned up
-            self.assertEqual(list(target.glob("*.tmp")), [])
+            # unfinished temp files must be cleaned up and nothing counts as installed
+            self.assertEqual(list(target.glob("*.part*")) + list(target.glob("*.tmp")), [])
+            self.assertFalse(models._files_complete(target, spec.required_files))
 
 
 class TestPillVisibility(unittest.TestCase):
@@ -207,7 +179,11 @@ class TestDynamicHardwareLabels(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             window = _make_window(tmp)
-            with patch.object(hardware, "gpu_ready", return_value=True):
+            from cadence.core.models import default_model
+
+            with patch.object(mw, "downloaded_models", return_value=[default_model()]), patch.object(
+                hardware, "gpu_ready", return_value=True
+            ):
                 window.update_engine_status()
                 self.assertEqual(window._gpu_label.text(), "Local · GPU Ready")
                 self.assertIn("Ready", window._engine_status.text())
@@ -279,7 +255,9 @@ class TestControllerPillTransitions(unittest.TestCase):
             controller, recorder = self._controller(tmp, bridge)
             for trigger in (controller.toggle_recording, controller.start_hold_recording):
                 recorder.is_recording = False
-                trigger()
+                # Machine-independent: pretend a speech model is installed.
+                with patch("cadence.core.controller.downloaded_models", return_value=[object()]):
+                    trigger()
                 QApplication.processEvents()
                 QTest.qWait(320)
                 self.assertTrue(pill.isVisible(), "pill must be visible after trigger")

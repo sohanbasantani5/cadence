@@ -6,8 +6,9 @@ Three models ship in the registry:
   #2 canary_180m  — NVIDIA Canary 180M Flash (INT8)      ~213 MB  Grade B+
   #3 whisper_small_en — Whisper Small English (INT8)     ~248 MB  Grade B
 
-Downloads stream straight from Hugging Face in Python with resume/retry and a live
-``(downloaded, total, eta_seconds)`` progress callback — no visible console window.
+Downloads fetch 8 MiB blocks over ~10 parallel connections straight from Hugging Face
+with atomic resume/retry and a live ``(downloaded, total, eta_seconds)`` callback — no
+visible console window. See ``cadence.core.downloader``.
 Before downloading we scan the local PC folders for the same files and hard-link /
 copy them in place with zero re-download.
 """
@@ -16,21 +17,25 @@ from __future__ import annotations
 
 import os
 import shutil
-import tempfile
-import threading
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 import httpx
 
-from cadence.config import get_app_data_dir, get_models_dir
+from cadence.config import get_models_dir
+from cadence.core.downloader import (
+    LEGACY_SUFFIX,
+    META_SUFFIX,
+    PART_SUFFIX,
+    DownloadCancelled,
+    DownloadError,
+    ParallelDownloader,
+    cleanup_partials,
+    make_client,
+)
 
 _HF_RESOLVE = "https://huggingface.co/{repo_id}/resolve/main/{path}"
-_DOWNLOAD_TIMEOUT = 60.0
-_CHUNK = 1024 * 64
-_MAX_RETRIES = 3
 
 # Project root (parent of the cadence package dir holding this file)
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -197,8 +202,26 @@ def local_search_dirs() -> list[Path]:
     return [d for d in dict.fromkeys(dirs)]  # de-dup, keep order
 
 
-def _files_complete(directory: Path, required: tuple[str, ...], min_size: int = 64) -> bool:
+def has_partial_files(directory: Path) -> bool:
+    """True when ``directory`` holds unfinished ``.part`` / ``.part.json`` / ``.tmp`` files."""
     if not directory.is_dir():
+        return False
+    return any(
+        next(directory.glob("*" + suffix), None) is not None
+        for suffix in (PART_SUFFIX, META_SUFFIX, LEGACY_SUFFIX)
+    )
+
+
+def _files_complete(
+    directory: Path, required: tuple[str, ...], min_size: int = 64, strict: bool = True
+) -> bool:
+    """Every required ONNX/tokenizer file exists and is non-empty.
+
+    ``strict`` also rejects a folder with unfinished ``.part``/``.tmp`` files beside the
+    model (used for Cadence's own install folder; browser downloads in other folders are
+    none of our business).
+    """
+    if not directory.is_dir() or (strict and has_partial_files(directory)):
         return False
     for name in required:
         p = directory / name
@@ -215,7 +238,7 @@ def find_local_model(spec: ModelSpec, dirs: list[Path] | None = None) -> tuple[b
     if own not in search:
         search.insert(0, own)
     for directory in search:
-        if _files_complete(directory, spec.required_files):
+        if _files_complete(directory, spec.required_files, strict=directory == own):
             return True, directory
     return False, None
 
@@ -254,7 +277,7 @@ def link_local_files(spec: ModelSpec, source_dir: Path) -> list[Path]:
 
 
 # ----------------------------------------------------------------------
-# Download with live progress + ETA + resume
+# Parallel Range download with live progress, ETA, resume and cancel
 # ----------------------------------------------------------------------
 
 def _file_url(spec: ModelSpec, mf: ModelFile) -> str:
@@ -262,82 +285,8 @@ def _file_url(spec: ModelSpec, mf: ModelFile) -> str:
 
 
 def _cleanup_partials(target: Path) -> None:
-    """Remove any half-written ``.tmp`` files left by a cancelled/failed download."""
-    try:
-        for tmp in target.glob("*.tmp"):
-            tmp.unlink(missing_ok=True)
-    except OSError:
-        pass
-
-
-def _download_one(
-    client: httpx.Client,
-    url: str,
-    dest: Path,
-    cancel: Callable[[], bool],
-    progress: Callable[[int, int, float], None] | None,
-    label: str,
-) -> bool:
-    """Stream one file to ``dest`` with resume support. Returns True on success."""
-    part = Path(str(dest) + ".tmp")
-    resume_at = 0
-    if part.exists():
-        resume_at = part.stat().st_size
-        if resume_at > 0 and dest.exists() and dest.stat().st_size >= resume_at:
-            # Already fully downloaded
-            return True
-
-    headers: dict[str, str] = {}
-    if resume_at > 0:
-        headers["Range"] = f"bytes={resume_at}-"
-
-    attempt = 0
-    while True:
-        attempt += 1
-        try:
-            mode = "ab" if resume_at > 0 else "wb"
-            with client.stream("GET", url, headers=headers, timeout=_DOWNLOAD_TIMEOUT) as resp:
-                resp.raise_for_status()
-                if resume_at > 0 and resp.status_code != 206:
-                    # Server ignores ranges — start over
-                    resume_at = 0
-                    part.unlink(missing_ok=True)
-                    headers = {}
-                    mode = "wb"
-                    continue
-
-                total_hdr = resp.headers.get("content-length")
-                total = int(total_hdr) + resume_at if total_hdr and resume_at else int(total_hdr or 0)
-                downloaded = resume_at
-                start = time.monotonic()
-                opened = part.open(mode)
-                try:
-                    for chunk in resp.iter_bytes(chunk_size=_CHUNK):
-                        if cancel():
-                            return False
-                        if not chunk:
-                            continue
-                        opened.write(chunk)
-                        downloaded += len(chunk)
-                        if progress and total:
-                            elapsed = time.monotonic() - start
-                            rate = downloaded / elapsed if elapsed > 0 else 0.0
-                            eta = (total - downloaded) / rate if rate > 0 else 0.0
-                            progress(downloaded, total, eta)
-                finally:
-                    opened.close()
-
-            if cancel():
-                part.unlink(missing_ok=True)
-                return False
-            part.replace(dest)
-            return True
-        except (httpx.HTTPError, OSError, httpx.TransportError):
-            if cancel():
-                return False
-            if attempt >= _MAX_RETRIES:
-                return False
-            time.sleep(1.5 * attempt)
+    """Remove unfinished temp files left by a cancelled/failed download."""
+    cleanup_partials(target)
 
 
 def download_model(
@@ -345,66 +294,38 @@ def download_model(
     progress: Callable[[int, int, float], None] | None = None,
     cancel: Callable[[], bool] | None = None,
     dest_dir: Path | None = None,
+    *,
+    force: bool = False,
+    client=None,
 ) -> tuple[bool, str]:
     """Download every file of ``spec`` into its install directory.
 
+    Files download concurrently and each file is fetched in parallel Range blocks.
     Returns ``(ok, message)``. ``progress`` receives ``(bytes_downloaded, total_bytes,
-    eta_seconds)`` aggregates across all files of this model.
+    eta_seconds)`` aggregated across all files. ``force`` re-downloads files that already
+    exist (the old copy stays in place until the new one is complete).
     """
     target = dest_dir or spec.model_dir()
     target.mkdir(parents=True, exist_ok=True)
-    cancel_fn = cancel or (lambda: False)
-
-    total_bytes = 0
-    for mf in spec.files:
-        try:
-            with httpx.stream("HEAD", _file_url(spec, mf), timeout=_DOWNLOAD_TIMEOUT) as resp:
-                resp.raise_for_status()
-                if cl := resp.headers.get("content-length"):
-                    total_bytes += int(cl)
-        except Exception:
-            pass  # unknown size is fine — progress is still reported per-file
-
-    aggregated = [0]  # downloaded so far (all files)
-    start_time = time.monotonic()
-
+    own_client = client is None
+    client = client or make_client()
+    downloader = ParallelDownloader(client, progress=progress, cancel=cancel, force=force)
     try:
-        with httpx.Client(timeout=_DOWNLOAD_TIMEOUT, follow_redirects=True) as client:
-            for index, mf in enumerate(spec.files):
-                if cancel_fn():
-                    _cleanup_partials(target)
-                    return False, "Download cancelled."
-                phase_label = f"Downloading {mf.local} ({index + 1}/{len(spec.files)})..."
-                ok = _download_one(
-                    client,
-                    _file_url(spec, mf),
-                    target / mf.local,
-                    cancel_fn,
-                    progress,
-                    phase_label,
-                )
-                if not ok:
-                    _cleanup_partials(target)
-                    if cancel_fn():
-                        return False, "Download cancelled."
-                    return False, f"Failed to download {mf.local}."
-                # Re-emit aggregate progress after each file completes
-                aggregated[0] = sum(
-                    (target / f.local).stat().st_size if (target / f.local).exists() else 0
-                    for f in spec.files
-                )
-                if progress:
-                    elapsed = time.monotonic() - start_time
-                    rate = aggregated[0] / elapsed if elapsed > 0 else 0.0
-                    agg_eta = (total_bytes - aggregated[0]) / rate if rate > 0 else 0.0
-                    progress(aggregated[0], total_bytes, agg_eta)
-    except Exception as exc:  # pragma: no cover - network edge cases
+        downloader.run([(_file_url(spec, mf), target / mf.local) for mf in spec.files])
+    except DownloadCancelled:
+        _cleanup_partials(target)
+        return False, "Download cancelled."
+    except DownloadError as exc:
+        return False, f"Download failed: {exc}. Progress is kept - press Download to resume."
+    except Exception as exc:  # pragma: no cover - unexpected edge cases
         return False, f"Download failed: {exc}"
+    finally:
+        if own_client:
+            client.close()
 
-    # Final sanity check: all required files present
-    ok_files = all((target / name).is_file() for name in spec.required_files)
-    if not ok_files:
-        return False, "Download finished but files are missing — please try again."
+    # Final sanity check: all required files present and complete
+    if not _files_complete(target, spec.required_files):
+        return False, "Download finished but files are missing - please try again."
     return True, "Model downloaded and verified."
 
 
@@ -417,12 +338,13 @@ def download_model_with_progress(
     progress: Callable[[int, int, float], None] | None = None,
     cancel: Callable[[], bool] | None = None,
     local_dirs: list[Path] | None = None,
+    force: bool = False,
 ) -> tuple[bool, str]:
-    """Fetch a model, preferring a zero-download local match.
+    """Fetch a model, preferring a zero-download local match (unless ``force``).
 
     1. Scans local PC folders for the model's required files.
     2. If found, links/copies them into the install dir instantly.
-    3. Otherwise downloads via httpx with resume, progress, and ETA.
+    3. Otherwise downloads in parallel Range blocks with resume, progress, and ETA.
     """
     cancel_fn = cancel or (lambda: False)
     dirs = list(local_dirs or local_search_dirs())
@@ -430,7 +352,7 @@ def download_model_with_progress(
     if progress:
         progress(0, 0, 0.0)
 
-    found, source = find_local_model(spec, dirs)
+    found, source = (False, None) if force else find_local_model(spec, dirs)
     if found:
         if source == spec.model_dir():
             return True, f"{spec.name} is already installed locally."
@@ -447,7 +369,7 @@ def download_model_with_progress(
         if progress:
             progress(downloaded, total, eta)
 
-    ok, msg = download_model(spec, progress_adapter, cancel_fn)
+    ok, msg = download_model(spec, progress_adapter, cancel_fn, force=force)
     if not ok:
         return False, msg
 
@@ -486,7 +408,7 @@ def activate_model(db, spec: ModelSpec) -> None:
     db.set_setting("asr_model_id", spec.id)
     db.set_setting("parakeet_model_name", spec.asr_model_name)
     db.set_setting("parakeet_model_dir", str(spec.model_dir()))
-    db.set_setting("asr_provider", "parakeet_onnx")
+    # The provider choice (auto / local-only) is the user's; a model download never overrides it.
 
 
 def model_size_text(spec: ModelSpec) -> str:
@@ -525,3 +447,27 @@ def delete_model(spec: ModelSpec, model_dir: Path | None = None) -> tuple[bool, 
     if target.exists():
         return False, f"{spec.name} could not be fully removed."
     return True, f"{spec.name} deleted — {spec.size_mb:,} MB freed."
+
+
+def cleanup_incomplete_models(models_dir: Path | None = None) -> list[Path]:
+    """Remove unfinished downloads under the models folder; return what was removed.
+
+    * Registry model folders that are not complete (partial or corrupt files) are deleted.
+    * Leftover ``.part`` / ``.part.json`` / ``.tmp`` files in any other folder are deleted.
+
+    Complete models and every non-model file are left untouched.
+    """
+    root = models_dir or get_models_dir()
+    removed: list[Path] = []
+    if not root.is_dir():
+        return removed
+    registry = {spec.slug: spec for spec in MODEL_REGISTRY.values()}
+    for folder in sorted(p for p in root.iterdir() if p.is_dir()):
+        spec = registry.get(folder.name)
+        if spec is not None and not _files_complete(folder, spec.required_files):
+            shutil.rmtree(folder, ignore_errors=True)
+            removed.append(folder)
+        elif has_partial_files(folder):
+            cleanup_partials(folder)
+            removed.append(folder)
+    return removed

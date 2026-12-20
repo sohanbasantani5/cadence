@@ -34,6 +34,7 @@ from cadence.config import DEFAULT_SETTINGS, THEME, ThemeMode, set_theme_mode
 from cadence.core.audio import AudioRecorder
 from cadence.core.database import Database
 from cadence.core.hardware import gpu_ready, readiness_label
+from cadence.core.transcriber import active_engine_label, effective_asr_provider
 from cadence.core.injector import copy_to_clipboard
 from cadence.core.models import (
     MODEL_REGISTRY,
@@ -51,6 +52,7 @@ from cadence.core.models import (
     verify_model_loads,
 )
 from cadence.core.startup_registry import is_startup_enabled, set_startup_enabled
+from cadence.core.audio import SYSTEM_DEFAULT_MIC_LABEL
 from cadence.ui.icons import (
     IconName,
     _get_icon_pixmap,
@@ -58,73 +60,66 @@ from cadence.ui.icons import (
     cadence_app_icon,
     cadence_logo_pixmap,
     clear_icon_cache,
+    crisp_ink,
     nav_icon,
     refresh_icon_widgets,
     theme_icon_ink,
 )
-from cadence.ui.onboarding import OnboardingWizard
-from cadence.ui.theme import build_stylesheet
+from cadence.core.downloader import DownloadTelemetry
+from cadence.ui.onboarding import ModelDownloadWorker, OnboardingWizard
+from cadence.ui.theme import apply_tooltip_palette, build_stylesheet
 from cadence.ui.widgets import (
     HomeFeedCard,
+    ShortcutRecorderButton,
     SmoothToggleSwitch,
+    StyledComboBox,
     StatCard,
     DictionaryRow,
     format_number_compact,
+    highlight_matches,
 )
+
+HOME_MAX_CONTENT_WIDTH = 1120
+PAGE_MAX_CONTENT_WIDTH = 960
+
+
+def _dynamic_side_margin(page_width: int, max_content_width: int) -> int:
+    """Side margin that centers ``max_content_width`` inside a full-width page.
+
+    Never below 36px — at desktop widths the content keeps its full width and the
+    page simply gains symmetric whitespace (no stretch squeezing)."""
+    if page_width <= 0:
+        return 36
+    return max(36, (page_width - max_content_width) // 2)
+
+
+def _configure_scroll_area(area: QScrollArea) -> QScrollArea:
+    """Every scrollable panel: resizable widget, as-needed bars, smooth wheel steps."""
+    area.setWidgetResizable(True)
+    area.setFrameShape(QFrame.Shape.NoFrame)
+    area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+    area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    bar = area.verticalScrollBar()
+    bar.setSingleStep(48)
+    bar.setPageStep(240)
+    return area
+
+
+def _wrap_centered(page: QWidget, inner: QWidget) -> QWidget:  # pragma: no cover - legacy shim
+    """Deprecated: dynamic resizeEvent margins replaced stretch-centering (it squeezed pages)."""
+    inner.setObjectName("CenteredContent")
+    page.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+    inner.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+    outer = QHBoxLayout(page)
+    outer.setContentsMargins(36, 28, 36, 28)
+    outer.setSpacing(0)
+    outer.addWidget(inner)
+    return inner
 
 
 # ----------------------------------------------------------------------
 # Model download worker
 # ----------------------------------------------------------------------
-
-
-class ModelDownloadWorker(QObject):
-    progress = Signal(int, int, float)  # bytes_downloaded, total_bytes, eta_seconds
-    finished = Signal(bool, str)  # success, message
-    status = Signal(str)
-
-    def __init__(self, spec: ModelSpec, local_dirs: list[Path]) -> None:
-        super().__init__()
-        self._model = spec
-        self._local_dirs = local_dirs
-        self._cancel_event = threading.Event()
-
-    def cancel(self) -> None:
-        """Request cancellation — checked between every chunk, aborts immediately."""
-        self._cancel_event.set()
-
-    def is_cancelled(self) -> bool:
-        return self._cancel_event.is_set()
-
-    def run(self) -> None:
-        try:
-            if self.is_cancelled():
-                self.finished.emit(False, "Download cancelled.")
-                return
-            self.status.emit(f"Scanning local directories for {self._model.name}...")
-            found, found_path = check_local_model_files(self._model, self._local_dirs)
-            if found and found_path:
-                self.status.emit(f"Found locally at {found_path}, linking...")
-                self.finished.emit(True, f"Model linked from {found_path} (zero re-download).")
-                return
-
-            self.status.emit(f"Downloading {self._model.name} ({self._model.size_mb} MB)...")
-
-            def progress_cb(downloaded: int, total: int, eta: float) -> None:
-                if not self.is_cancelled():
-                    self.progress.emit(downloaded, total, eta)
-
-            success, msg = download_model_with_progress(
-                self._model,
-                progress_cb,
-                self.is_cancelled,
-            )
-            if self.is_cancelled():
-                self.finished.emit(False, "Download cancelled.")
-                return
-            self.finished.emit(success, msg)
-        except Exception as e:  # noqa: BLE001 - never let a worker crash the app
-            self.finished.emit(False, f"Download failed: {e}")
 
 
 # ----------------------------------------------------------------------
@@ -171,7 +166,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Cadence")
         self.setWindowIcon(cadence_app_icon())  # main window + Windows taskbar
         self.resize(1100, 720)
-        self.setMinimumSize(900, 600)
+        self.setMinimumSize(1020, 680)
 
         self.db = db
         self._controller = None
@@ -180,10 +175,12 @@ class MainWindow(QMainWindow):
         self._on_dictionary_changed = on_dictionary_changed
         self._on_open_window = on_open_window
 
+        self._dynamic_pages: list = []
         self._settings_dialog: SettingsDialog | None = None
         self._nav_buttons: list[QPushButton] = []
         self._active_index = 0
         self._banner: QFrame | None = None
+        self._shortcut_buttons: dict[str, list[ShortcutRecorderButton]] = {}
         self._model_jobs: dict[str, dict] = {}
         self._models_message: str = ""
 
@@ -252,6 +249,30 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._position_toast()
+        self._apply_dynamic_margins()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._apply_dynamic_margins()
+        QTimer.singleShot(0, self._apply_dynamic_margins)
+
+    # ---- dynamic page margins (full-width pages, centered by margins) -----------
+
+    def _register_dynamic_page(self, page: QWidget, layout, max_content_width: int) -> None:
+        page.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        pages = getattr(self, "_dynamic_pages", None)
+        if pages is None:
+            pages = self._dynamic_pages = []
+        pages.append((page, layout, max_content_width))
+        side = _dynamic_side_margin(page.width(), max_content_width)
+        layout.setContentsMargins(side, 28, side, 28)
+
+    def _apply_dynamic_margins(self) -> None:
+        for page, layout, max_content_width in getattr(self, "_dynamic_pages", []):
+            side = _dynamic_side_margin(page.width(), max_content_width)
+            margins = layout.contentsMargins()
+            if margins.left() != side or margins.right() != side or margins.top() != 28 or margins.bottom() != 28:
+                layout.setContentsMargins(side, 28, side, 28)
 
     # ------------------------------------------------------------------
     # Theme: single source of truth. One click → whole UI switches.
@@ -268,6 +289,7 @@ class MainWindow(QMainWindow):
             app = QApplication.instance()
             if app:
                 app.setStyleSheet(build_stylesheet(mode))
+                apply_tooltip_palette(mode)
             clear_icon_cache()
             for widget in (self, self._settings_dialog):
                 if widget is not None:
@@ -291,6 +313,25 @@ class MainWindow(QMainWindow):
     def update_greeting(self, name: str) -> None:
         if hasattr(self, "_greeting"):
             self._greeting.setText(f"Welcome back, {name}" if name.strip() else "Welcome back")
+
+    def refresh_greeting(self) -> None:
+        """Re-read the saved display name from the DB (startup + every history refresh)."""
+        try:
+            name = self.db.get_setting("user_name", "").strip()
+        except Exception:  # noqa: BLE001 - greeting must never break the feed
+            return
+        self.update_greeting(name)
+
+    def refresh_stats(self) -> None:
+        """Live Home counters: stored lifetime stats, self-healed from rows when zero."""
+        if not hasattr(self, "_stat_cards"):
+            return
+        stats = self.db.get_lifetime_stats()
+        if stats.total_words <= 0:
+            stats = self.db.recalculate_lifetime_stats()
+        self._stat_cards["total words"].set_value(format_number_compact(int(stats.total_words)))
+        self._stat_cards["wpm"].set_value(format_number_compact(int(stats.avg_wpm)))
+        self._stat_cards["day streak"].set_value(format_number_compact(int(stats.day_streak)))
 
     # ------------------------------------------------------------------
     # UI construction
@@ -395,8 +436,8 @@ class MainWindow(QMainWindow):
         self._page_models = QWidget()
         self._page_models.setObjectName("ModelsPage")
         ml = QVBoxLayout(self._page_models)
-        ml.setContentsMargins(32, 28, 32, 28)
         ml.setSpacing(16)
+        self._register_dynamic_page(self._page_models, ml, PAGE_MAX_CONTENT_WIDTH)
         self._models_layout = ml
         self._page_shortcuts = self._build_shortcuts_page()
         for page in (self._page_home, self._page_dictionary, self._page_models, self._page_shortcuts):
@@ -425,22 +466,43 @@ class MainWindow(QMainWindow):
         spec = next((m for m in downloaded if m.id == active_id), downloaded[0])
         return self._MODEL_SHORT_NAMES.get(spec.id, spec.name)
 
-    def update_engine_status(self) -> None:
-        """Refresh the sidebar pill and Engine Status from the live provider state."""
+    def update_engine_status(self, last_engine: str | None = None) -> None:
+        """Refresh the sidebar pill and Engine Status with the engine that is really active.
+
+        ``last_engine`` is what transcribed the latest dictation (e.g. a local fallback
+        after a Groq 429); it is remembered until the next update.
+        """
+        if last_engine is not None:
+            self._last_engine = last_engine
+        settings = self.db.get_all_settings()
+        cloud = effective_asr_provider(settings) == "cloud"
         label = readiness_label()
         is_gpu = gpu_ready()
-        self._gpu_label.setText(f"Local · {label}")
-        self._gpu_label.setToolTip(
-            "CUDAExecutionProvider active" if is_gpu else "Running on CPU (CPUExecutionProvider)"
-        )
-        self._gpu_dot.setProperty("gpu", "true" if is_gpu else "false")
+        engine = active_engine_label(settings)
+        if cloud:
+            self._gpu_label.setText("Cloud · Groq Whisper")
+            self._gpu_label.setToolTip(f"Active Transcription: {engine}\nLocal Parakeet is used only if Groq is offline or rate-limited.")
+        else:
+            self._gpu_label.setText(f"Local · {label}")
+            self._gpu_label.setToolTip(
+                "CUDAExecutionProvider active" if is_gpu else "Running on CPU (CPUExecutionProvider)"
+            )
+        self._gpu_dot.setProperty("gpu", "true" if (is_gpu or cloud) else "false")
         self._gpu_dot.style().unpolish(self._gpu_dot)
         self._gpu_dot.style().polish(self._gpu_dot)
         name = self._active_model_name()
-        if name == "No model installed":
-            self._engine_status.setText("No model installed — download one in Models")
+        if cloud:
+            text = f"Active Transcription: {engine}"
+            if name != "No model installed":
+                text += f"\nFallback: {name} · {label}"
+        elif name == "No model installed":
+            text = "No model installed — download one in Models, or add a Groq key in Settings"
         else:
-            self._engine_status.setText(f"Engine: {name} · {label}")
+            text = f"Active Transcription: {engine} · {name} · {label}"
+        last = getattr(self, "_last_engine", "")
+        if last and "fallback" in last.lower():
+            text += "\nLast dictation fell back to local Parakeet (Groq offline or rate-limited)"
+        self._engine_status.setText(text)
 
     def _create_nav_button(self, icon_name: IconName, label: str, index: int) -> QPushButton:
         btn = QPushButton()
@@ -451,8 +513,8 @@ class MainWindow(QMainWindow):
         lay = QHBoxLayout(btn)
         lay.setContentsMargins(14, 10, 14, 10)
         lay.setSpacing(10)
-        icon = nav_icon(icon_name, theme_icon_ink)
-        icon.setFixedSize(20, 20)
+        icon = nav_icon(icon_name, crisp_ink)
+        icon.setFixedSize(18, 18)
         lay.addWidget(icon)
         text = QLabel(label)
         text.setObjectName("NavLabel")
@@ -475,6 +537,8 @@ class MainWindow(QMainWindow):
     def _switch_page(self, index: int) -> None:
         self._set_active_nav(index)
         self.stack.setCurrentIndex(index)
+        self._apply_dynamic_margins()
+        QTimer.singleShot(0, self._apply_dynamic_margins)
         if index == 0:
             self.refresh_history()
         elif index == 1:
@@ -489,12 +553,16 @@ class MainWindow(QMainWindow):
         page = QWidget()
         page.setObjectName("HomePage")
         outer = QHBoxLayout(page)
-        outer.setContentsMargins(32, 28, 32, 28)
         outer.setSpacing(24)
+        self._register_dynamic_page(page, outer, HOME_MAX_CONTENT_WIDTH)
+        self._home_layout = outer
+        self._home_page = page
 
-        # ========== LEFT COLUMN (flex 1) ==========
+        # ========== LEFT COLUMN (feed, stretch=1 — never squeezed) ==========
         left_col = QWidget()
         left_col.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        left_col.setMinimumWidth(380)
+        self._home_left_column = left_col
         left_layout = QVBoxLayout(left_col)
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.setSpacing(16)
@@ -513,11 +581,18 @@ class MainWindow(QMainWindow):
         eyebrow.setObjectName("SectionLabel")
         header_row.addWidget(eyebrow)
         header_row.addStretch()
+        self._search_count_lbl = QLabel("")
+        self._search_count_lbl.setObjectName("SearchMatchCount")
+        header_row.addWidget(self._search_count_lbl)
         self._search_input = QLineEdit()
         self._search_input.setObjectName("HomeSearch")
         self._search_input.setPlaceholderText("Search transcripts…")
         self._search_input.setClearButtonEnabled(True)
-        self._search_input.setFixedWidth(280)
+        # Fluid width: fixed 280px overflowed the feed column (and slid under the
+        # stats rail) at restored window sizes. Expanding with a modest minimum.
+        self._search_input.setMinimumWidth(150)
+        self._search_input.setMaximumWidth(320)
+        self._search_input.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._search_input.textChanged.connect(self.refresh_history)
         header_row.addWidget(self._search_input)
         left_layout.addLayout(header_row)
@@ -529,13 +604,8 @@ class MainWindow(QMainWindow):
         fl.setContentsMargins(0, 0, 0, 0)
         fl.setSpacing(0)
 
-        self._feed_area = QScrollArea()
+        self._feed_area = _configure_scroll_area(QScrollArea())
         self._feed_area.setObjectName("HomeScrollArea")
-        self._feed_area.setWidgetResizable(True)
-        self._feed_area.setFrameShape(QFrame.Shape.NoFrame)
-        self._feed_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self._feed_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._feed_area.verticalScrollBar().setSingleStep(48)
         viewport = QWidget()
         viewport.setObjectName("HomeScrollViewport")
         viewport.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -554,7 +624,7 @@ class MainWindow(QMainWindow):
         bl = QHBoxLayout(self._banner)
         bl.setContentsMargins(16, 12, 16, 12)
         bl.setSpacing(10)
-        bt = QLabel("Ready to dictate! Hold Alt+1 (or tap Ctrl+2) anywhere on Windows. You can customize your shortcuts anytime in Settings.")
+        bt = QLabel("Ready to dictate! Hold Ctrl+Shift+Space (or tap Ctrl+2) anywhere on Windows. You can customize your shortcuts anytime in Settings.")
         bt.setObjectName("WelcomeBannerText")
         bt.setWordWrap(True)
         bl.addWidget(bt, 1)
@@ -567,9 +637,10 @@ class MainWindow(QMainWindow):
 
         outer.addWidget(left_col, 1)
 
-        # ========== RIGHT COLUMN (230px fixed) ==========
+        # ========== RIGHT COLUMN (230px fixed rail, beside the feed) ==========
         right_col = QWidget()
         right_col.setFixedWidth(230)
+        self._home_stats_column = right_col
         right_col.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
         right_layout = QVBoxLayout(right_col)
         right_layout.setContentsMargins(0, 0, 0, 0)
@@ -587,8 +658,10 @@ class MainWindow(QMainWindow):
             ("day streak", format_number_compact(day_streak)),
         ]
 
+        self._stat_cards: dict[str, StatCard] = {}
         for title, value in stat_cards_data:
             card = StatCard(title, value)
+            self._stat_cards[title] = card
             right_layout.addWidget(card)
 
         right_layout.addStretch()
@@ -602,8 +675,9 @@ class MainWindow(QMainWindow):
         eh = QLabel("Engine Status")
         eh.setObjectName("SectionLabel")
         el.addWidget(eh)
-        self._engine_status = QLabel(f"Engine: {self._active_model_name()} · {readiness_label()}")
+        self._engine_status = QLabel("")
         self._engine_status.setObjectName("EngineStatusLabel")
+        self._engine_status.setWordWrap(True)
         el.addWidget(self._engine_status)
         
         # Start Dictation — single button with an icon (text can never overlap)
@@ -652,7 +726,10 @@ class MainWindow(QMainWindow):
 
         query = self._search_input.text() if hasattr(self, "_search_input") else ""
         entries = self.db.list_transcriptions(search=query)
+        match_count = 0
         for entry in entries:
+            if query.strip() and entry.display_text:
+                match_count += highlight_matches(entry.display_text, query)[1]
             card = HomeFeedCard(
                 entry,
                 on_copy=self._on_copy,
@@ -660,11 +737,26 @@ class MainWindow(QMainWindow):
                 on_delete=self._on_delete,
                 on_play=self._on_play_wav,
                 on_toast=self.show_toast,
+                highlight_query=query,
             )
             self._feed_layout.addWidget(card)
             self._feed_layout.addWidget(_divider())
         self._feed_layout.addStretch()
+        self._update_search_count(query, match_count, home=True)
+        self.refresh_stats()
+        self.refresh_greeting()
         log.info("home feed refreshed: %d rows visible", len(entries))
+
+    def _update_search_count(self, query: str, count: int, home: bool) -> None:
+        label = getattr(self, "_search_count_lbl" if home else "_dict_search_count_lbl", None)
+        if label is None:
+            return
+        if not query.strip():
+            label.setText("")
+        elif count == 1:
+            label.setText("1 match")
+        else:
+            label.setText(f"{count} matches")
 
     def _on_copy(self, text: str) -> None:
         copy_to_clipboard(text)
@@ -682,14 +774,37 @@ class MainWindow(QMainWindow):
         page = QWidget()
         page.setObjectName("DictionaryPage")
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(32, 28, 32, 28)
         layout.setSpacing(16)
+        self._register_dynamic_page(page, layout, PAGE_MAX_CONTENT_WIDTH)
+        self._dictionary_layout = layout
         layout.addWidget(_section_label("DICTIONARY"))
+
+        # Segmented tabs: keep the user's own words uncluttered, but let them browse the
+        # built-in Cadence Brain (250+ terms) and verify it directly in the app.
+        tabs = QHBoxLayout()
+        tabs.setSpacing(10)
+        self._dict_tab_buttons: dict[str, QPushButton] = {}
+        for label, value in (("My Words", "mine"), ("Built-in Brain", "brain")):
+            btn = QPushButton(label)
+            btn.setObjectName("ThemeBtn")  # same segmented look as the Theme and pill toggles
+            btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            btn.clicked.connect(lambda _=False, v=value: self._set_dict_tab(v))
+            tabs.addWidget(btn)
+            self._dict_tab_buttons[value] = btn
+        tabs.addStretch()
+        layout.addLayout(tabs)
+        self._dict_tab = "mine"
         self._dict_search = QLineEdit()
         self._dict_search.setObjectName("DictionarySearch")
         self._dict_search.setPlaceholderText("Search dictionary…")
         self._dict_search.textChanged.connect(self.refresh_dictionary)
-        layout.addWidget(self._dict_search)
+        self._dict_search_count_lbl = QLabel("")
+        self._dict_search_count_lbl.setObjectName("DictSearchMatchCount")
+        search_row = QHBoxLayout()
+        search_row.setSpacing(10)
+        search_row.addWidget(self._dict_search, 1)
+        search_row.addWidget(self._dict_search_count_lbl)
+        layout.addLayout(search_row)
 
         add_row = QHBoxLayout()
         add_row.setSpacing(8)
@@ -713,6 +828,18 @@ class MainWindow(QMainWindow):
         add_row.addWidget(import_btn)
         layout.addLayout(add_row)
 
+        ask_row = QHBoxLayout()
+        ask_row.addWidget(QLabel("Ask before saving new words"))
+        ask_row.addStretch()
+        self._ask_words_toggle = SmoothToggleSwitch(
+            self.db.get_setting("ask_before_saving_words", "true").lower() == "true"
+        )
+        self._ask_words_toggle.toggled.connect(
+            lambda on: self.db.set_setting("ask_before_saving_words", "true" if on else "false")
+        )
+        ask_row.addWidget(self._ask_words_toggle)
+        layout.addLayout(ask_row)
+
         tip = QLabel(
             "Tip: Import custom words or phrases from .txt, .csv, .json, or .srt files."
         )
@@ -720,12 +847,8 @@ class MainWindow(QMainWindow):
         tip.setWordWrap(False)
         layout.addWidget(tip)
 
-        scroll = QScrollArea()
+        scroll = _configure_scroll_area(QScrollArea())
         scroll.setObjectName("DictionaryScroll")
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         viewport = QWidget()
         viewport.setObjectName("DictionaryViewport")
         self._dict_list = QVBoxLayout(viewport)
@@ -733,6 +856,7 @@ class MainWindow(QMainWindow):
         self._dict_list.setSpacing(0)
         scroll.setWidget(viewport)
         layout.addWidget(scroll, 1)
+        self._set_dict_tab("mine")  # highlights the tab; also shows the add/import controls
         self.refresh_dictionary()
         return page
 
@@ -747,6 +871,7 @@ class MainWindow(QMainWindow):
         self._dict_input.clear()
         self.refresh_dictionary()
         self._on_dictionary_changed()
+        self.show_toast(f"Saved to dictionary: {text}")
 
     def _import_dictionary(self) -> None:
         """Open the dictionary import dialog from the main Dictionary page."""
@@ -754,21 +879,107 @@ class MainWindow(QMainWindow):
 
         dialog = DictionaryImportDialog(self)
         if dialog.exec():
-            for word in dialog.get_words():
+            words = dialog.get_words()
+            for word in words:
                 self.db.add_dictionary_word(word, category="manual")
             self.refresh_dictionary()
             self._on_dictionary_changed()
+            self.show_toast(f"Imported {len(words)} word(s) to dictionary")
 
     def _pin_dictionary_word(self, word_id: int) -> None:
         self.db.promote_dictionary_word(word_id)
         self.refresh_dictionary()
+        self.show_toast("Pinned as a custom word")
+
+    def _edit_dictionary_word(self, word_id: int, new_word: str) -> str | None:
+        """Save an inline dictionary edit: DB + notes mirror, UI refresh, hints via _on_dictionary_changed."""
+        error = self.db.update_dictionary_word(word_id, new_word)
+        if error:
+            return error
+        self.refresh_dictionary()
+        self._on_dictionary_changed()
+        self.show_toast("Word updated")
+        return None
 
     def _delete_dictionary_word(self, word_id: int) -> None:
         self.db.delete_dictionary_word(word_id)
         self.refresh_dictionary()
         self._on_dictionary_changed()
+        self.show_toast("Removed from dictionary")
+
+    def _refresh_brain_list(self) -> None:
+        """Read-only view of the built-in terms, grouped and searchable."""
+        from cadence.core.database import _starter_data
+
+        while self._dict_list.count() > 0:
+            item = self._dict_list.takeAt(0)
+            if item.widget():
+                widget = item.widget()
+                widget.setParent(None)
+                widget.deleteLater()
+        query = self._dict_search.text().strip().lower() if hasattr(self, "_dict_search") else ""
+        data = _starter_data()
+        names = {
+            "ai_and_coding": "AI & coding",
+            "design_and_video": "Design & video",
+            "business_finance_india": "Business, startups & India finance",
+            "hinglish_and_phrases": "Hinglish & everyday phrases",
+        }
+        shown = 0
+        for key, terms in data.get("terms", {}).items():
+            matches = [t for t in terms if not query or query in t.lower()]
+            if not matches:
+                continue
+            header = QLabel(f"{names.get(key, key)}  ·  {len(matches)}")
+            header.setObjectName("SectionLabel")
+            self._dict_list.addWidget(header)
+            for term in matches:
+                row = QLabel(term)
+                row.setObjectName("DictWord")
+                if query:
+                    row.setTextFormat(Qt.TextFormat.RichText)
+                    row.setText(highlight_matches(term, query)[0])
+                self._dict_list.addWidget(row)
+                shown += 1
+        corrections = data.get("phonetic_corrections", {})
+        if corrections and not query:
+            header = QLabel(f"Built-in corrections  ·  {len(corrections)}")
+            header.setObjectName("SectionLabel")
+            self._dict_list.addWidget(header)
+            for heard, fixed in corrections.items():
+                row = QLabel(f"{heard}  →  {fixed}")
+                row.setObjectName("DictWord")
+                self._dict_list.addWidget(row)
+        if shown == 0 and not query:
+            empty = QLabel("No built-in terms found.")
+            empty.setObjectName("DialogSubtitle")
+            self._dict_list.addWidget(empty)
+        self._dict_list.addStretch()
+        brain_matches = 0
+        if query:
+            for terms in data.get("terms", {}).values():
+                for term in terms:
+                    if query in term.lower():
+                        brain_matches += highlight_matches(term, query)[1]
+        self._update_search_count(query, brain_matches, home=False)
+
+    def _set_dict_tab(self, tab: str) -> None:
+        self._dict_tab = tab
+        for value, btn in self._dict_tab_buttons.items():
+            btn.setProperty("active", "true" if value == tab else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        mine = tab == "mine"
+        for widget in (getattr(self, "_dict_add_btn", None), getattr(self, "_dict_import_btn", None),
+                       getattr(self, "_dict_input", None), getattr(self, "_ask_words_toggle", None)):
+            if widget is not None:
+                widget.setVisible(mine)
+        self.refresh_dictionary()
 
     def refresh_dictionary(self) -> None:
+        if getattr(self, "_dict_tab", "mine") == "brain":
+            self._refresh_brain_list()
+            return
         while self._dict_list.count() > 0:
             item = self._dict_list.takeAt(0)
             if item.widget():
@@ -777,44 +988,118 @@ class MainWindow(QMainWindow):
                 widget.deleteLater()
         query = self._dict_search.text() if hasattr(self, "_dict_search") else ""
         words = self.db.list_dictionary(search=query)
+        match_count = 0
         for word in words:
+            if query.strip():
+                match_count += highlight_matches(word.word, query)[1]
             row = DictionaryRow(
                 word,
                 on_pin=self._pin_dictionary_word,
                 on_delete=self._delete_dictionary_word,
+                on_edit=self._edit_dictionary_word,
+                highlight_query=query,
             )
             row.setObjectName("DictionaryRow")
             self._dict_list.addWidget(row)
         self._dict_list.addStretch()
+        self._update_search_count(query, match_count, home=False)
 
-    def _build_shortcuts_page(self) -> QWidget:
-        page = QWidget()
-        page.setObjectName("ShortcutsPage")
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(32, 28, 32, 28)
-        layout.setSpacing(16)
-        layout.addWidget(_section_label("GLOBAL SHORTCUTS"))
+    # ---- live shortcut recording (shared by this page and Settings) ----------
+
+    def _set_hotkeys_suspended(self, suspended: bool) -> None:
+        controller = getattr(self, "_controller", None)
+        if controller is not None and hasattr(controller, "set_hotkeys_suspended"):
+            controller.set_hotkeys_suspended(suspended)
+        elif controller is not None and getattr(controller, "hotkeys", None) is not None:
+            controller.hotkeys.set_suspended(suspended)
+
+    def _make_shortcut_recorder(self, key: str, spec: str) -> ShortcutRecorderButton:
+        from cadence.core.hotkeys import validate_shortcut
+
+        btn = ShortcutRecorderButton(
+            spec,
+            allow_escape=(key == "hotkey_cancel"),
+            validator=lambda new_spec, k=key: validate_shortcut(k, new_spec, self.db.get_all_settings()),
+            on_capture_started=lambda: self._set_hotkeys_suspended(True),
+            on_capture_stopped=lambda: self._set_hotkeys_suspended(False),
+        )
+        btn.shortcut_changed.connect(lambda new_spec, k=key: self.apply_shortcut(k, new_spec))
+        btn.shortcut_rejected.connect(lambda msg: self.show_toast(msg))
+        self._shortcut_buttons.setdefault(key, []).append(btn)
+        return btn
+
+    def apply_shortcut(self, key: str, spec: str) -> None:
+        """Persist a shortcut, live-reload the global hook, sync every recorder copy."""
+        from cadence.core.hotkeys import normalize_shortcut
+
+        normalized = normalize_shortcut(spec) or spec
+        self.db.set_setting(key, normalized)
+        if self._controller is not None and hasattr(self._controller, "reload_hotkeys"):
+            self._controller.reload_hotkeys()
+        elif self._controller is not None and getattr(self._controller, "hotkeys", None) is not None:
+            self._controller.hotkeys.update_bindings(
+                {key.replace("hotkey_", ""): normalized}
+            )
+        for btn in self._shortcut_buttons.get(key, []):
+            btn.set_shortcut(normalized)
+        dialog = getattr(self, "_settings_dialog", None)
+        if dialog is not None and hasattr(dialog, "_sync_shortcut"):
+            dialog._sync_shortcut(key, normalized)
+        self.show_toast("Shortcut updated")
+
+    def reset_shortcuts(self) -> None:
+        from cadence.config import DEFAULT_SETTINGS
+
+        for key in ("hotkey_hold", "hotkey_toggle", "hotkey_cancel", "hotkey_copy_last", "hotkey_open_app"):
+            self.db.set_setting(key, DEFAULT_SETTINGS[key])
+        if self._controller is not None and hasattr(self._controller, "reload_hotkeys"):
+            self._controller.reload_hotkeys()
+        for key, buttons in self._shortcut_buttons.items():
+            for btn in buttons:
+                btn.set_shortcut(DEFAULT_SETTINGS[key])
+        dialog = getattr(self, "_settings_dialog", None)
+        if dialog is not None and hasattr(dialog, "_sync_all_shortcuts"):
+            dialog._sync_all_shortcuts()
+        self.show_toast("Shortcuts reset to defaults")
+
+    def _shortcut_rows_layout(self, layout: QVBoxLayout) -> None:
+        from cadence.core.hotkeys import SHORTCUT_ACTIONS
+
         s = self.db.get_all_settings()
-        rows = [
-            ("Hold to talk", s.get("hotkey_hold", "alt+1")),
-            ("Toggle dictation", s.get("hotkey_toggle", "ctrl+2")),
-            ("Cancel", s.get("hotkey_cancel", "esc")),
-            ("Copy last transcript", s.get("hotkey_copy_last", "alt+3")),
-            ("Open Cadence", s.get("hotkey_open_app", "alt+shift+c")),
-        ]
-        for label, spec in rows:
+        for key, label in SHORTCUT_ACTIONS:
             row = QHBoxLayout()
             row.addWidget(QLabel(label))
             row.addStretch()
-            cap = QLabel(spec.upper())
-            cap.setObjectName("KeycapButton")
-            row.addWidget(cap)
+            row.addWidget(self._make_shortcut_recorder(key, s.get(key, "")))
             layout.addLayout(row)
             line = QFrame()
             line.setFixedHeight(1)
             line.setObjectName("FeedDivider")
             layout.addWidget(line)
+
+    def _build_shortcuts_page(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("ShortcutsPage")
+        outer = QVBoxLayout(page)
+        outer.setSpacing(16)
+        self._register_dynamic_page(page, outer, PAGE_MAX_CONTENT_WIDTH)
+        self._shortcuts_layout = outer
+        outer.addWidget(_section_label("GLOBAL SHORTCUTS"))
+        scroll = _configure_scroll_area(QScrollArea())
+        scroll.setObjectName("ShortcutsScroll")
+        viewport = QWidget()
+        layout = QVBoxLayout(viewport)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        self._shortcut_rows_layout(layout)
         layout.addStretch()
+        scroll.setWidget(viewport)
+        outer.addWidget(scroll, 1)
+        reset_btn = QPushButton("Reset to Defaults")
+        reset_btn.setObjectName("SecondaryButton")
+        reset_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        reset_btn.clicked.connect(self.reset_shortcuts)
+        outer.addWidget(reset_btn)
         return page
 
     # ------------------------------------------------------------------
@@ -838,10 +1123,8 @@ class MainWindow(QMainWindow):
             msg.setWordWrap(True)
             layout.addWidget(msg)
 
-        scroll = QScrollArea()
+        scroll = _configure_scroll_area(QScrollArea())
         scroll.setObjectName("ModelsScroll")
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
         inner = QWidget()
         il = QVBoxLayout(inner)
         il.setContentsMargins(0, 0, 0, 0)
@@ -912,41 +1195,35 @@ class MainWindow(QMainWindow):
         found = is_model_downloaded(spec) or spec.id in {m.id for m in downloaded}
         job = self._model_jobs.get(spec.id)
 
-        if spec.id == active_id:
-            status_text, status_kind = "Active", "ready"
-        elif found:
-            status_text, status_kind = "Downloaded", "ready"
-        else:
-            status_text, status_kind = "Not downloaded", ""
-
-        status = QLabel(status_text)
-        status.setObjectName("ModelStatus")
-        status.setProperty("status", status_kind)
-        status.style().unpolish(status)
-        status.style().polish(status)
-
-        actions = QVBoxLayout()
-        actions.setSpacing(6)
+        # ONE right-side group in the same row: [Grade badge] [one status/action].
+        # No separate far-right status label — "Active" appears exactly once (the pill).
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
 
         if job is not None:
-            self._attach_download_ui(spec, actions, job)
+            job_box = QVBoxLayout()
+            job_box.setSpacing(4)
+            self._attach_download_ui(spec, job_box, job)
+            actions.addLayout(job_box)
         else:
-            btn = QPushButton()
             if spec.id == active_id:
-                btn.setObjectName("ModelActionBtn")
-                btn.setText("Active")
-                btn.setEnabled(False)
+                pill_btn = QPushButton("Active")
+                pill_btn.setObjectName("ModelActivePill")
+                pill_btn.setProperty("status", "ready")
+                pill_btn.setEnabled(False)
+                actions.addWidget(pill_btn)
             elif found:
-                btn.setObjectName("ModelActionBtn")
-                btn.setText("Select")
-                btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-                btn.clicked.connect(lambda _, s=spec: self._select_model(s))
+                use_btn = QPushButton("Use")
+                use_btn.setObjectName("ModelActionBtn")
+                use_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+                use_btn.clicked.connect(lambda _, s=spec: self._select_model(s))
+                actions.addWidget(use_btn)
             else:
-                btn.setObjectName("ModelDownloadBtn")
-                btn.setText("Download")
-                btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-                btn.clicked.connect(lambda _, s=spec: self._download_model(s))
-            actions.addWidget(btn)
+                dl_btn = QPushButton("Download")
+                dl_btn.setObjectName("ModelDownloadBtn")
+                dl_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+                dl_btn.clicked.connect(lambda _, s=spec: self._download_model(s))
+                actions.addWidget(dl_btn)
 
             if found:
                 del_btn = QPushButton("Delete")
@@ -957,7 +1234,6 @@ class MainWindow(QMainWindow):
                 actions.addWidget(del_btn)
 
         cl.addLayout(actions)
-        cl.addWidget(status)
         return card
 
     def _attach_download_ui(self, spec: ModelSpec, actions: QVBoxLayout, job: dict) -> None:
@@ -989,6 +1265,7 @@ class MainWindow(QMainWindow):
     def _select_model(self, spec: ModelSpec) -> None:
         activate_model(self.db, spec)
         self._models_message = f"{spec.name} is now active."
+        self.show_toast(f"Active model: {spec.name}")
         self.update_engine_status()
         self._refresh_models()
 
@@ -1015,7 +1292,6 @@ class MainWindow(QMainWindow):
             else:
                 self.db.set_setting("asr_model_id", "")
                 self.db.set_setting("parakeet_model_dir", "")
-                self.db.set_setting("asr_provider", "parakeet_onnx")
                 msg += " No model installed — download one in Models."
         self._models_message = msg
         self.update_engine_status()
@@ -1048,6 +1324,7 @@ class MainWindow(QMainWindow):
             "progress": None,
             "eta": None,
             "cancel": None,
+            "telemetry": DownloadTelemetry(spec.name),
         }
         self._model_jobs[spec.id] = job
 
@@ -1056,20 +1333,14 @@ class MainWindow(QMainWindow):
             if current is None:
                 return
             pct = int(downloaded / total * 100) if total else 0
-            mb = downloaded / (1024 * 1024)
-            total_mb = total / (1024 * 1024) if total else 0
+            text = current["telemetry"].update(downloaded, total)
             try:
                 bar = current.get("progress")
                 if bar is not None:
                     bar.setValue(pct)
                 label = current.get("eta")
                 if label is not None:
-                    if total:
-                        label.setText(
-                            f"{pct}%  ·  {mb:.1f}/{total_mb:.1f} MB  ·  ETA ~{int(eta)}s"
-                        )
-                    else:
-                        label.setText(f"{mb:.1f} MB downloaded…")
+                    label.setText(text)
             except RuntimeError:
                 pass  # widgets were rebuilt mid-download
 
@@ -1191,16 +1462,11 @@ class SettingsDialog(QDialog):
 
         sl.addStretch()
 
-        acc = QPushButton("Account")
-        acc.setObjectName("SettingsNavButton")
-        acc.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        acc.clicked.connect(lambda: self._switch_settings_tab(0))
-        sl.addWidget(acc)
-
         split.addWidget(sidebar)
 
         self._stack = QStackedWidget()
         self._stack.setObjectName("SettingsContent")
+        self._shortcut_buttons: dict[str, list[ShortcutRecorderButton]] = {}
         self._pages = [
             self._build_profile_page(),
             self._build_engine_page(),
@@ -1209,13 +1475,25 @@ class SettingsDialog(QDialog):
             self._build_sound_page(),
             self._build_plans_page(),
         ]
-        for p in self._pages:
-            self._stack.addWidget(p)
+        for idx, p in enumerate(self._pages):
+            if idx == 1:
+                self._stack.addWidget(p)  # Engine page already owns its QScrollArea
+            else:
+                scroll = _configure_scroll_area(QScrollArea())
+                scroll.setObjectName(f"SettingsScroll{idx}")
+                scroll.setWidget(p)
+                self._stack.addWidget(scroll)
         split.addWidget(self._stack, 1)
 
         v.addLayout(split)
         self._switch_settings_tab(0)
         self._sync_startup_state()
+
+    def show_toast(self, message: str) -> None:
+        """Forward to the main window's toast (the dialog has none of its own)."""
+        parent = self.parent()
+        if parent is not None and hasattr(parent, "show_toast"):
+            parent.show_toast(message)
 
     # ---- startup state --------------------------------------------------
 
@@ -1258,6 +1536,7 @@ class SettingsDialog(QDialog):
 
     def _on_theme_clicked(self, mode: ThemeMode) -> None:
         self.theme_changed.emit(mode)
+        self.show_toast("Theme: Warm Espresso" if mode == ThemeMode.WARM_ESPRESSO else "Theme: Warm Cream")
 
     # ---- tabs ----------------------------------------------------------
 
@@ -1315,6 +1594,42 @@ class SettingsDialog(QDialog):
         cl.addLayout(theme_row)
         self._sync_theme_buttons(THEME.mode)
 
+        pill_lbl = QLabel("Floating pill")
+        pill_lbl.setObjectName("SectionLabel")
+        cl.addWidget(pill_lbl)
+        pill_row = QHBoxLayout()
+        pill_row.setSpacing(10)
+        self._pill_mode_buttons: dict[str, QPushButton] = {}
+        for label, value in (("Wave Only", "dynamic"), ("Wave + Live Preview", "live_preview")):
+            btn = QPushButton(label)
+            btn.setObjectName("ThemeBtn")  # same segmented look as the Theme toggle above
+            btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            btn.clicked.connect(lambda _=False, m=value: self._on_pill_mode_clicked(m))
+            pill_row.addWidget(btn)
+            self._pill_mode_buttons[value] = btn
+        reset_pill = QPushButton("Reset pill position")
+        reset_pill.setObjectName("SecondaryButton")
+        reset_pill.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        reset_pill.clicked.connect(self._reset_pill_position)
+        pill_row.addWidget(reset_pill)
+        pill_row.addStretch()
+        cl.addLayout(pill_row)
+        self._sync_pill_mode_buttons(s.get("pill_mode", "dynamic"))
+
+        pos_row = QHBoxLayout()
+        pos_row.setSpacing(10)
+        self._pill_position_buttons: dict[str, QPushButton] = {}
+        for label in ("Bottom", "Top", "Left", "Right"):
+            btn = QPushButton(label)
+            btn.setObjectName("ThemeBtn")
+            btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            btn.clicked.connect(lambda _=False, e=label.lower(): self._on_pill_position_clicked(e))
+            pos_row.addWidget(btn)
+            self._pill_position_buttons[label.lower()] = btn
+        pos_row.addStretch()
+        cl.addLayout(pos_row)
+        self._sync_pill_position_buttons()
+
         s_row = QHBoxLayout()
         s_row.addWidget(QLabel("Launch at startup"))
         s_row.addStretch()
@@ -1331,9 +1646,61 @@ class SettingsDialog(QDialog):
         layout.addStretch()
         return page
 
+    def _current_pill_edge(self) -> str:
+        raw = self.db.get_setting("pill_position", "").strip().lower()
+        if raw in ("bottom", "top", "left", "right"):
+            return raw
+        controller = self._controller
+        if controller is not None and hasattr(controller, "load_pill_edge"):
+            try:
+                return str(controller.load_pill_edge()).lower()
+            except Exception:  # noqa: BLE001
+                pass
+        return "bottom"
+
+    def _sync_pill_position_buttons(self) -> None:
+        edge = self._current_pill_edge()
+        for value, btn in getattr(self, "_pill_position_buttons", {}).items():
+            btn.setProperty("active", "true" if value == edge else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def _on_pill_position_clicked(self, edge: str) -> None:
+        edge = str(edge).lower()
+        if self._controller is not None and hasattr(self._controller, "move_pill_to_edge"):
+            self._controller.move_pill_to_edge(edge)
+        elif edge == "bottom" and self._controller is not None and hasattr(self._controller, "reset_pill_position"):
+            self._controller.reset_pill_position()
+        # pill_position is the persisted dock state ("bottom" is the default/reset)
+        self.db.set_setting("pill_position", edge)
+        self._sync_pill_position_buttons()
+        self.show_toast(f"Pill moved to {edge.capitalize()}")
+
+    def _reset_pill_position(self) -> None:
+        """Reset = Bottom-Center (the Bottom selector button does the same)."""
+        self._on_pill_position_clicked("bottom")
+
+    def _sync_pill_mode_buttons(self, mode: str) -> None:
+        mode = "live_preview" if mode == "live_preview" else "dynamic"
+        for value, btn in self._pill_mode_buttons.items():
+            btn.setProperty("active", "true" if value == mode else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def current_pill_mode(self) -> str:
+        return next((v for v, b in self._pill_mode_buttons.items() if b.property("active") == "true"), "dynamic")
+
+    def _on_pill_mode_clicked(self, mode: str) -> None:
+        if self._controller is not None and hasattr(self._controller, "update_pill_mode"):
+            self._controller.update_pill_mode(mode)  # persists + updates the live pill
+        else:
+            self.db.set_setting("pill_mode", mode)
+        self._sync_pill_mode_buttons(mode)
+        self.show_toast("Pill: Wave + Live Preview" if mode == "live_preview" else "Pill: Wave Only")
+
     def _on_name_changed(self, name: str) -> None:
         """Persist the user's name as they type and keep the greeting live."""
-        self.db.set_setting("user_name", name.strip())
+        self.db.set_setting("user_name", name.strip())  # saved on every keystroke; no toast
         parent = self.parent()
         if parent is not None and hasattr(parent, "update_greeting"):
             parent.update_greeting(name.strip())
@@ -1345,12 +1712,12 @@ class SettingsDialog(QDialog):
             self._startup_toggle.setChecked(actual)
         # Keep the database flag synced with what Windows actually has.
         self.db.set_setting("launch_at_startup", "true" if actual else "false")
+        self.show_toast("Starts with Windows" if actual else "Won't start with Windows")
 
     def _build_engine_page(self) -> QWidget:
         page = QWidget()
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll = _configure_scroll_area(QScrollArea())
+        scroll.setObjectName("EngineScroll")
         inner = QWidget()
         layout = QVBoxLayout(inner)
         layout.setContentsMargins(32, 28, 32, 28)
@@ -1358,16 +1725,40 @@ class SettingsDialog(QDialog):
 
         s = self.db.get_all_settings()
 
-        asr_card = self._card("SPEECH RECOGNITION (LOCAL PARAKEET V3)")
+        asr_card = self._card("SPEECH RECOGNITION")
         al = QVBoxLayout(asr_card)
         al.setContentsMargins(16, 16, 16, 16)
         al.setSpacing(10)
 
-        al.addWidget(QLabel("ASR Provider"))
-        self._asr_provider = QComboBox()
-        self._asr_provider.addItems(["parakeet_onnx", "parakeet_http", "cloud_openai"])
-        self._asr_provider.setCurrentText(s.get("asr_provider", "parakeet_onnx"))
+        self._active_engine_lbl = QLabel()
+        self._active_engine_lbl.setObjectName("ActiveEngineLabel")
+        self._active_engine_lbl.setWordWrap(True)
+        al.addWidget(self._active_engine_lbl)
+
+        al.addWidget(QLabel("Transcription engine"))
+        self._asr_provider = StyledComboBox()
+        for text, value in (
+            ("Auto — Groq Whisper first, local Parakeet fallback", "auto"),
+            ("Local Parakeet only (offline, CPU)", "parakeet_onnx"),
+            ("Parakeet HTTP server", "parakeet_http"),
+        ):
+            self._asr_provider.addItem(text, value)
+        current = s.get("asr_provider", "auto")
+        current = "auto" if current in ("", "cloud_openai") else current
+        self._asr_provider.setCurrentIndex(max(self._asr_provider.findData(current), 0))
         al.addWidget(self._asr_provider)
+
+        al.addWidget(QLabel("Cloud Whisper model (Groq, uses your Groq key; falls back to local Parakeet)"))
+        self._asr_cloud_model = StyledComboBox()
+        self._asr_cloud_model.addItem("whisper-large-v3  (recommended: slow speech, Hinglish)", "whisper-large-v3")
+        self._asr_cloud_model.addItem("whisper-large-v3-turbo  (lowest latency)", "whisper-large-v3-turbo")
+        idx = self._asr_cloud_model.findData(s.get("asr_cloud_model", "whisper-large-v3"))
+        self._asr_cloud_model.setCurrentIndex(max(idx, 0))
+        al.addWidget(self._asr_cloud_model)
+        hint = QLabel("Auto uses Groq Whisper (Hinglish + English) whenever a Groq key is saved. Local Parakeet is English-only and fully offline.")
+        hint.setObjectName("DialogSubtitle")
+        hint.setWordWrap(True)
+        al.addWidget(hint)
 
         al.addWidget(QLabel("Local Parakeet v3 ONNX Folder"))
         self._parakeet_dir = QLineEdit(s.get("parakeet_model_dir", ""))
@@ -1386,9 +1777,12 @@ class SettingsDialog(QDialog):
         ll.setSpacing(10)
 
         ll.addWidget(QLabel("Enable LLM cleanup"))
-        self._llm_enabled = QCheckBox("Use Groq (openai/gpt-oss-20b) to clean up transcripts")
-        self._llm_enabled.setChecked(s.get("llm_enabled", "true").lower() == "true")
-        ll.addWidget(self._llm_enabled)
+        self._llm_enabled = SmoothToggleSwitch(s.get("llm_enabled", "true").lower() == "true")
+        ll.addWidget(self._toggle_row(
+            "Clean up transcripts",
+            "Groq, then OpenRouter, then Gemini if a provider is rate-limited or offline.",
+            self._llm_enabled,
+        ))
 
         ll.addWidget(QLabel("Base URL"))
         self._llm_base_url = QLineEdit(s.get("llm_base_url", "https://api.groq.com/openai/v1"))
@@ -1398,16 +1792,42 @@ class SettingsDialog(QDialog):
         self._llm_model = QLineEdit(s.get("llm_model", "openai/gpt-oss-20b"))
         ll.addWidget(self._llm_model)
 
-        ll.addWidget(QLabel("API key (saved once, never shown again)"))
-        self._llm_api_key = QLineEdit()
-        self._llm_api_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self._llm_api_key.setPlaceholderText("••••  Type to replace the saved key")
+        ll.addWidget(QLabel("1. Groq API key (primary, fastest)"))
+        self._llm_api_key = self._key_field(s, "llm_api_key")
         ll.addWidget(self._llm_api_key)
 
+        ll.addWidget(QLabel("2. OpenRouter API key (fallback)"))
+        self._openrouter_key = self._key_field(s, "openrouter_api_key")
+        ll.addWidget(self._openrouter_key)
+        ll.addWidget(QLabel("OpenRouter model (openrouter/free auto-picks a working free model)"))
+        or_row = QHBoxLayout()
+        self._openrouter_model = StyledComboBox()
+        self._openrouter_model.setEditable(True)
+        self._openrouter_model.addItem("openrouter/free")
+        self._openrouter_model.setCurrentText(s.get("openrouter_model", "openrouter/free") or "openrouter/free")
+        or_row.addWidget(self._openrouter_model, 1)
+        refresh = QPushButton("Refresh Free Models")
+        refresh.setObjectName("SecondaryButton")
+        refresh.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        refresh.clicked.connect(self._refresh_free_models)
+        self._refresh_models_btn = refresh
+        or_row.addWidget(refresh)
+        ll.addLayout(or_row)
+
+        ll.addWidget(QLabel("3. Google Gemini API key (fallback)"))
+        self._gemini_key = self._key_field(s, "gemini_api_key")
+        ll.addWidget(self._gemini_key)
+        ll.addWidget(QLabel("Gemini model"))
+        self._gemini_model = QLineEdit(s.get("gemini_model", "gemini-2.5-flash"))
+        ll.addWidget(self._gemini_model)
+
         ll.addWidget(QLabel("Auto-learn new terms to custom dictionary"))
-        self._auto_dict = QCheckBox("Auto-learn dictionary")
-        self._auto_dict.setChecked(s.get("auto_learn_dictionary", "true").lower() == "true")
-        ll.addWidget(self._auto_dict)
+        self._auto_dict = SmoothToggleSwitch(s.get("auto_learn_dictionary", "true").lower() == "true")
+        ll.addWidget(self._toggle_row(
+            "Learn new words",
+            "Suggest new names and terms for your dictionary. You confirm each one first.",
+            self._auto_dict,
+        ))
 
         layout.addWidget(llm_card)
 
@@ -1427,11 +1847,19 @@ class SettingsDialog(QDialog):
         save_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         save_btn.clicked.connect(self._save_engine_settings)
         self._engine_save_btn = save_btn
-        for field in (self._parakeet_dir, self._parakeet_http, self._llm_base_url, self._llm_model, self._llm_api_key):
+        for field in (
+            self._parakeet_dir, self._parakeet_http, self._llm_base_url, self._llm_model,
+            self._llm_api_key, self._openrouter_key, self._gemini_key, self._gemini_model,
+        ):
             field.textChanged.connect(self._on_engine_field_changed)
         self._asr_provider.currentTextChanged.connect(self._on_engine_field_changed)
-        self._llm_enabled.stateChanged.connect(self._on_engine_field_changed)
-        self._auto_dict.stateChanged.connect(self._on_engine_field_changed)
+        self._asr_provider.currentTextChanged.connect(lambda _t: self._refresh_active_engine())
+        self._asr_cloud_model.currentTextChanged.connect(lambda _t: self._refresh_active_engine())
+        self._refresh_active_engine()
+        self._asr_cloud_model.currentTextChanged.connect(self._on_engine_field_changed)
+        self._openrouter_model.currentTextChanged.connect(self._on_engine_field_changed)
+        self._llm_enabled.toggled.connect(self._on_engine_field_changed)
+        self._auto_dict.toggled.connect(self._on_engine_field_changed)
         self._retention_spin.valueChanged.connect(self._on_engine_field_changed)
         layout.addWidget(save_btn)
         layout.addStretch()
@@ -1442,29 +1870,108 @@ class SettingsDialog(QDialog):
         outer.addWidget(scroll)
         return page
 
+    @staticmethod
+    def _toggle_row(title: str, description: str, toggle: QWidget) -> QFrame:
+        """Rounded settings row: bold title, muted description, pill switch on the right."""
+        row = QFrame()
+        row.setObjectName("ToggleRow")
+        h = QHBoxLayout(row)
+        h.setContentsMargins(14, 12, 14, 12)
+        h.setSpacing(16)
+        text = QVBoxLayout()
+        text.setSpacing(2)
+        t = QLabel(title)
+        t.setObjectName("ToggleTitle")
+        d = QLabel(description)
+        d.setObjectName("ToggleDesc")
+        d.setWordWrap(True)
+        text.addWidget(t)
+        text.addWidget(d)
+        h.addLayout(text, 1)
+        h.addWidget(toggle, 0, Qt.AlignmentFlag.AlignVCenter)
+        return row
+
+    @staticmethod
+    def _key_field(s: dict[str, str], key: str) -> QLineEdit:
+        """Masked, always-empty key input: the saved key is never loaded into the UI."""
+        field = QLineEdit()
+        field.setEchoMode(QLineEdit.EchoMode.Password)
+        saved = bool(s.get(key, "").strip())
+        field.setPlaceholderText("••••  Saved — type to replace" if saved else "Paste API key (optional)")
+        return field
+
+    def _refresh_free_models(self) -> None:
+        """GET openrouter.ai/api/v1/models and list the free ones."""
+        from cadence.core.cleaner import fetch_openrouter_free_models
+
+        current = self._openrouter_model.currentText()
+        try:
+            models = fetch_openrouter_free_models()
+        except Exception:
+            self.show_toast("Couldn't reach OpenRouter")
+            return
+        self._openrouter_model.clear()
+        self._openrouter_model.addItems(models)
+        self._openrouter_model.setCurrentText(current or "openrouter/free")
+        self.show_toast(f"{len(models) - 1} free models found")
+
     def _on_engine_field_changed(self, *_args) -> None:
         """Mark the engine form dirty; values commit on the Save button."""
         if getattr(self, "_engine_save_btn", None) is not None:
             self._engine_save_btn.setEnabled(True)
 
+    def _refresh_active_engine(self) -> None:
+        """Live "Active Transcription: ..." line reflecting the form (not yet saved)."""
+        preview = dict(self.db.get_all_settings())
+        preview["asr_provider"] = self._asr_provider.currentData() or "auto"
+        preview["asr_cloud_model"] = self._asr_cloud_model.currentData() or "whisper-large-v3"
+        if self._llm_api_key_typed():
+            preview["llm_api_key"] = "set"  # presence only
+        label = active_engine_label(preview)
+        if effective_asr_provider(preview) == "cloud":
+            label += "  ·  fallback: Local Parakeet (CPU)"
+        elif (self._asr_provider.currentData() or "auto") == "auto":
+            label += "  ·  add a Groq key below to use Groq Whisper"
+        self._active_engine_lbl.setText(f"Active Transcription: {label}")
+
+    def _llm_api_key_typed(self) -> bool:
+        field = getattr(self, "_llm_api_key", None)
+        return bool(field is not None and field.text().strip())
+
     def _save_engine_settings(self) -> None:
         s = self.db.get_all_settings()
-        self.db.set_setting("asr_provider", self._asr_provider.currentText())
+        self.db.set_setting("asr_provider", self._asr_provider.currentData() or "auto")
         self.db.set_setting("parakeet_model_dir", self._parakeet_dir.text().strip())
         self.db.set_setting("parakeet_http_url", self._parakeet_http.text().strip())
         self.db.set_setting("llm_enabled", "true" if self._llm_enabled.isChecked() else "false")
         self.db.set_setting("auto_learn_dictionary", "true" if self._auto_dict.isChecked() else "false")
         self.db.set_setting("llm_base_url", self._llm_base_url.text().strip())
         self.db.set_setting("llm_model", self._llm_model.text().strip())
+        self.db.set_setting("asr_cloud_model", self._asr_cloud_model.currentData() or "whisper-large-v3")
+        self.db.set_setting("openrouter_model", self._openrouter_model.currentText().strip() or "openrouter/free")
+        self.db.set_setting("gemini_model", self._gemini_model.text().strip() or "gemini-2.5-flash")
         # NEVER overwrite a saved key with a blank/masked value — only write when typed
-        new_key = self._llm_api_key.text().strip()
-        if new_key:
-            self.db.set_setting("llm_api_key", new_key)
+        for field, key in (
+            (self._llm_api_key, "llm_api_key"),
+            (self._openrouter_key, "openrouter_api_key"),
+            (self._gemini_key, "gemini_api_key"),
+        ):
+            new_key = field.text().strip()
+            if new_key:
+                self.db.set_setting(key, new_key)
+                field.clear()
+                field.setPlaceholderText("••••  Saved — type to replace")
         self.db.set_setting("retention_hours", str(self._retention_spin.value()))
         self.db.purge_expired()
         parent = self.parent()
         if parent is not None and hasattr(parent, "refresh_history"):
             parent.refresh_history()
+        self._refresh_active_engine()
+        if parent is not None and hasattr(parent, "update_engine_status"):
+            parent.update_engine_status()
+        if self._controller is not None and hasattr(self._controller, "warmup_engine"):
+            self._controller.warmup_engine()  # background; no-op unless local is needed
+        self.show_toast("Settings applied")
 
     def _build_mic_page(self) -> QWidget:
         page = QWidget()
@@ -1477,62 +1984,168 @@ class SettingsDialog(QDialog):
         cl.setContentsMargins(16, 16, 16, 16)
         cl.setSpacing(10)
 
-        s = self.db.get_all_settings()
-        cl.addWidget(QLabel("Input device (active WASAPI devices only)"))
-        self._mic_combo = QComboBox()
-        for idx, name in AudioRecorder.list_input_devices():
-            self._mic_combo.addItem(name, idx)
-        cur = s.get("audio_device_index", "")
-        if cur.isdigit():
-            self._mic_combo.setCurrentIndex(self._mic_combo.findData(int(cur)))
+        cl.addWidget(QLabel("Input device"))
+        self._mic_combo = StyledComboBox()
         self._mic_combo.currentTextChanged.connect(self._on_engine_field_changed)
         cl.addWidget(self._mic_combo)
 
+        self._mic_status = QLabel("")
+        self._mic_status.setObjectName("DialogSubtitle")
+        self._mic_status.setWordWrap(True)
+        cl.addWidget(self._mic_status)
+
         row = QHBoxLayout()
-        row.addWidget(QLabel("Apply"))
         row.addStretch()
+        refresh = QPushButton("Refresh list")
+        refresh.setObjectName("SecondaryButton")
+        refresh.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        refresh.clicked.connect(lambda: self._populate_mics(refresh=True, announce=True))
+        row.addWidget(refresh)
         apply_mic = QPushButton("Apply")
-        apply_mic.setObjectName("SecondaryButton")
+        apply_mic.setObjectName("PrimaryButton")
+        apply_mic.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         apply_mic.clicked.connect(self._apply_mic)
         row.addWidget(apply_mic)
         cl.addLayout(row)
 
         layout.addWidget(card)
         layout.addStretch()
+        # Plain list only: rescanning (re-initialising PortAudio) happens on the explicit
+        # Refresh button, never while the Settings page is being built.
+        self._populate_mics(refresh=False)
         return page
+
+    def _populate_mics(self, refresh: bool = False, announce: bool = False) -> None:
+        """Fill the mic list (refresh=True rescans so newly plugged-in mics appear)."""
+        s = self.db.get_all_settings()
+        self._mic_combo.blockSignals(True)
+        self._mic_combo.clear()
+        self._mic_combo.addItem(SYSTEM_DEFAULT_MIC_LABEL, None)
+        for idx, name in AudioRecorder.list_input_devices(refresh=refresh):
+            self._mic_combo.addItem(name, idx)
+        saved_name = s.get("audio_device_name", "")
+        saved_idx = s.get("audio_device_index", "")
+        if saved_name in ("", "System default microphone") or saved_name == SYSTEM_DEFAULT_MIC_LABEL:
+            pos = 0  # Auto-Follow is the default and always the top item
+        else:
+            pos = self._mic_combo.findText(saved_name)
+            if pos < 0 and saved_idx.isdigit():
+                pos = self._mic_combo.findData(int(saved_idx))
+        self._mic_combo.setCurrentIndex(max(pos, 0))
+        self._mic_combo.blockSignals(False)
+        if (
+            saved_name
+            and saved_name not in ("System default microphone", SYSTEM_DEFAULT_MIC_LABEL)
+            and self._mic_combo.findText(saved_name) < 0
+        ):
+            self._mic_status.setText(f"\u201c{saved_name}\u201d is not connected; Cadence uses the system default until it is back.")
+        elif self._mic_combo.currentIndex() == 0:
+            self._mic_status.setText("Follows Windows' active default microphone automatically — plug in headphones and Cadence switches with them.")
+        else:
+            self._mic_status.setText("Cadence records at the mic's own sample rate and converts to 16 kHz automatically.")
+        if announce:
+            self.show_toast(f"Found {self._mic_combo.count() - 1} microphone(s)")
 
     def _apply_mic(self) -> None:
         idx = self._mic_combo.currentData()
+        name = self._mic_combo.currentText() if idx is not None else SYSTEM_DEFAULT_MIC_LABEL
         self.db.set_setting("audio_device_index", str(idx) if idx is not None else "")
+        self.db.set_setting("audio_device_name", name)
         if self._controller is not None and hasattr(self._controller, "update_audio_device"):
-            self._controller.update_audio_device(idx)
+            try:
+                self._controller.update_audio_device(idx, name)
+            except Exception as exc:  # noqa: BLE001 - keep Settings usable
+                self.show_toast(f"Couldn't open microphone: {exc}")
+                return
+        self._mic_status.setText("Cadence records at the mic's own sample rate and converts to 16 kHz automatically.")
+        self.show_toast(f"Microphone updated: {name}")
+
+    # ---- live shortcut recording (delegates to the main window when present) --
+
+    def _parent_window(self):
+        parent = self.parent()
+        return parent if parent is not None and hasattr(parent, "apply_shortcut") else None
+
+    def _set_hotkeys_suspended(self, suspended: bool) -> None:
+        parent = self._parent_window()
+        if parent is not None:
+            parent._set_hotkeys_suspended(suspended)
+        elif self._controller is not None and hasattr(self._controller, "set_hotkeys_suspended"):
+            self._controller.set_hotkeys_suspended(suspended)
+
+    def _sync_shortcut(self, key: str, spec: str) -> None:
+        for btn in self._shortcut_buttons.get(key, []):
+            btn.set_shortcut(spec)
+
+    def _sync_all_shortcuts(self) -> None:
+        s = self.db.get_all_settings()
+        for key, buttons in self._shortcut_buttons.items():
+            for btn in buttons:
+                btn.set_shortcut(s.get(key, ""))
+
+    def _on_settings_shortcut_changed(self, key: str, spec: str) -> None:
+        parent = self._parent_window()
+        if parent is not None:
+            parent.apply_shortcut(key, spec)  # persists + reloads hook + syncs both pages + toast
+            return
+        from cadence.core.hotkeys import normalize_shortcut
+
+        normalized = normalize_shortcut(spec) or spec
+        self.db.set_setting(key, normalized)
+        if self._controller is not None and hasattr(self._controller, "reload_hotkeys"):
+            self._controller.reload_hotkeys()
+        self._sync_shortcut(key, normalized)
+        self.show_toast("Shortcut updated")
 
     def _build_shortcuts_page(self) -> QWidget:
+        from cadence.core.hotkeys import SHORTCUT_ACTIONS, validate_shortcut
+
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(32, 28, 32, 28)
         layout.setSpacing(16)
         layout.addWidget(_section_label("GLOBAL SHORTCUTS"))
         s = self.db.get_all_settings()
-        rows = [
-            ("Hold to talk", s.get("hotkey_hold", "alt+1")),
-            ("Toggle dictation", s.get("hotkey_toggle", "ctrl+2")),
-            ("Cancel", s.get("hotkey_cancel", "esc")),
-            ("Copy last transcript", s.get("hotkey_copy_last", "alt+3")),
-            ("Open Cadence", s.get("hotkey_open_app", "alt+shift+c")),
-        ]
-        for label, spec in rows:
+        for key, label in SHORTCUT_ACTIONS:
             row = QHBoxLayout()
             row.addWidget(QLabel(label))
             row.addStretch()
-            cap = QLabel(spec.upper())
-            cap.setObjectName("KeycapButton")
-            row.addWidget(cap)
+            btn = ShortcutRecorderButton(
+                s.get(key, ""),
+                allow_escape=(key == "hotkey_cancel"),
+                validator=lambda new_spec, k=key: validate_shortcut(k, new_spec, self.db.get_all_settings()),
+                on_capture_started=lambda: self._set_hotkeys_suspended(True),
+                on_capture_stopped=lambda: self._set_hotkeys_suspended(False),
+            )
+            btn.shortcut_changed.connect(lambda new_spec, k=key: self._on_settings_shortcut_changed(k, new_spec))
+            btn.shortcut_rejected.connect(lambda msg: self.show_toast(msg))
+            self._shortcut_buttons.setdefault(key, []).append(btn)
+            row.addWidget(btn)
             layout.addLayout(row)
             line = QFrame()
             line.setFixedHeight(1)
             line.setObjectName("FeedDivider")
             layout.addWidget(line)
+        reset_btn = QPushButton("Reset to Defaults")
+        reset_btn.setObjectName("SecondaryButton")
+        reset_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+
+        def _reset() -> None:
+            parent = self._parent_window()
+            if parent is not None:
+                parent.reset_shortcuts()
+            else:
+                from cadence.config import DEFAULT_SETTINGS
+
+                for k in self._shortcut_buttons:
+                    self.db.set_setting(k, DEFAULT_SETTINGS[k])
+                if self._controller is not None and hasattr(self._controller, "reload_hotkeys"):
+                    self._controller.reload_hotkeys()
+                self._sync_all_shortcuts()
+                self.show_toast("Shortcuts reset to defaults")
+
+        reset_btn.clicked.connect(_reset)
+        layout.addWidget(reset_btn)
         layout.addStretch()
         return page
 

@@ -13,14 +13,40 @@ import numpy as np
 from cadence.config import get_cadence_logger
 from cadence.core.audio import AudioRecorder, RecordingResult
 from cadence.core.cleaner import TranscriptCleaner
-from cadence.core.database import Database, TranscriptionEntry
+from cadence.core.database import Database, TranscriptionEntry, starter_corrections, starter_priority_terms
 from cadence.core.hotkeys import GlobalHotkeyManager
 from cadence.core.injector import copy_to_clipboard, inspect_focused_window, paste_text_if_focused
 from cadence.core.models import downloaded_models
-from cadence.core.transcriber import Transcriber, TranscriberError
+from cadence.core.transcriber import (
+    Transcriber,
+    TranscriberError,
+    active_engine_label,
+    build_whisper_prompt,
+    effective_asr_provider,
+)
 from cadence.core.sounds import play_start_listening, play_done_pasted, play_cancel_error
 
 _LOG = get_cadence_logger(__name__)
+
+# Live Preview: re-transcribe the rolling window every ~1.3 s on local Parakeet.
+PREVIEW_INTERVAL = 1.3
+# Audio older than this is "committed" at a pause so each pass stays short and fast.
+PREVIEW_COMMIT_AFTER = 8.0
+PREVIEW_COMMIT_MIN = 5.0
+PREVIEW_NO_MODEL = "Live preview needs a local model (download one in Models)."
+PREVIEW_LOADING = "Loading local model for live preview…"
+
+
+def quietest_cut(samples: np.ndarray, rate: int, start_s: float, end_s: float) -> int:
+    """Index of the quietest 20 ms frame between ``start_s`` and ``end_s`` (a word gap)."""
+    frame = int(rate * 0.02)
+    lo, hi = int(start_s * rate), min(samples.size, int(end_s * rate))
+    if hi - lo < frame * 2:
+        return min(samples.size, hi)
+    seg = samples[lo:hi].astype(np.float32)
+    count = seg.size // frame
+    energy = np.mean(seg[: count * frame].reshape(count, frame) ** 2, axis=1)
+    return lo + int(np.argmin(energy)) * frame + frame // 2
 
 
 def join_chunk_transcripts(chunks: dict[int, str], tail: str = "") -> str:
@@ -47,6 +73,11 @@ class CadenceController:
         on_sound_cues_changed: Callable[[bool], None] | None = None,
         on_engine_ready: Callable[[], None] | None = None,
         on_toast: Callable[[str], None] | None = None,
+        on_word_suggestions: Callable[[list[dict[str, str]]], None] | None = None,
+        on_preview_text: Callable[[str], None] | None = None,
+        on_engine_changed: Callable[[str], None] | None = None,
+        on_pill_reset: Callable[[], None] | None = None,
+        on_pill_edge: Callable[[str], None] | None = None,
     ) -> None:
         self.db = db
         self.on_pill_state = on_pill_state
@@ -57,15 +88,24 @@ class CadenceController:
         self._on_sound_cues_changed = on_sound_cues_changed
         self._on_engine_ready = on_engine_ready
         self._on_toast = on_toast
+        self._on_word_suggestions = on_word_suggestions
+        self._on_preview_text = on_preview_text
+        self._on_engine_changed = on_engine_changed
+        self._on_pill_reset = on_pill_reset
+        self._on_pill_edge = on_pill_edge
+        # Words the user answered "No/Skip" to — never asked again this session.
+        self._skipped_terms: set[str] = set()
+        self._preview_stop = threading.Event()
+        self._preview_stop.set()
 
         settings = self.db.get_all_settings()
         dev_raw = settings.get("audio_device_index", "").strip()
         dev_idx = int(dev_raw) if dev_raw.isdigit() else None
-        sample_rate = int(settings.get("sample_rate", "16000") or "16000")
 
+        # Capture rate is chosen per device; the pipeline itself is always 16 kHz.
         self.recorder = AudioRecorder(
-            sample_rate=sample_rate,
             device_index=dev_idx,
+            device_name=settings.get("audio_device_name", ""),
             on_levels=on_audio_levels,
             on_chunk=self._on_audio_chunk,
         )
@@ -79,11 +119,13 @@ class CadenceController:
         self._active_mode = "hold"
         self._active_target_app = ""
         self._started_focus = None
+        self._focus_ready = threading.Event()
+        self._focus_ready.set()
 
         # Sound cues state
         self._sound_cues_enabled = settings.get("sound_cues", "true").lower() == "true"
         # Pill mode state
-        self._pill_mode = settings.get("pill_mode", "dynamic")
+        self._pill_mode = "live_preview" if settings.get("pill_mode") == "live_preview" else "dynamic"
 
         self.hotkeys = GlobalHotkeyManager(
             on_hold_start=self.start_hold_recording,
@@ -101,8 +143,24 @@ class CadenceController:
         self.hotkeys.start()
         # Recalculate lifetime stats in case of manual cleanup
         self.db.recalculate_lifetime_stats()
-        # Pre-warm Parakeet v3 in background to eliminate first-dictation lag
-        threading.Thread(target=self._warmup_transcriber, daemon=True).start()
+        # Resolve + validate the microphone now so the first hotkey press opens instantly.
+        threading.Thread(target=self.recorder.prepare, name="CadenceMicPrepare", daemon=True).start()
+        # Lazy engine: only warm local Parakeet (background thread) when it will be used.
+        if self._needs_local_model(self.db.get_all_settings()):
+            threading.Thread(target=self._warmup_transcriber, daemon=True).start()
+        elif self._on_engine_ready:
+            self._on_engine_ready()
+
+    def _needs_local_model(self, settings: dict[str, str]) -> bool:
+        """Local Parakeet is needed up front for Local mode or the Live Preview strip.
+
+        With a Groq key it is otherwise loaded lazily, only if Whisper falls back.
+        """
+        return effective_asr_provider(settings) == "local" or self._pill_mode == "live_preview"
+
+    def engine_label(self) -> str:
+        """What will transcribe the next dictation, e.g. "Groq Whisper (Cloud) · whisper-large-v3-turbo"."""
+        return active_engine_label(self.db.get_all_settings())
 
     def _warmup_transcriber(self) -> None:
         try:
@@ -121,7 +179,10 @@ class CadenceController:
         """Warm (or re-warm after a new model download) on a background thread."""
         if force:
             self.transcriber.reset()
-        threading.Thread(target=self._warmup_transcriber, daemon=True).start()
+        if self._needs_local_model(self.db.get_all_settings()):
+            threading.Thread(target=self._warmup_transcriber, daemon=True).start()
+        elif self._on_engine_ready:
+            self._on_engine_ready()
 
     def _on_audio_chunk(self, samples: np.ndarray, index: int) -> None:
         """Queue a completed speech slice for GPU transcription off the audio thread."""
@@ -134,7 +195,9 @@ class CadenceController:
         settings = self.db.get_all_settings()
         try:
             waveform = samples.astype(np.float32) / 32768.0
-            text = self.transcriber.transcribe_samples(waveform, self.recorder.sample_rate, settings)
+            text = self.transcriber.transcribe_samples(
+                waveform, self.recorder.sample_rate, settings, prompt=self._asr_prompt()
+            )
         except Exception as exc:
             _LOG.warning("background chunk %s failed: %s", index, exc)
             text = ""
@@ -143,27 +206,38 @@ class CadenceController:
         _LOG.info("background chunk %s asr_ms=%.1f", index, (time.perf_counter() - started) * 1000)
 
     def stop(self) -> None:
+        """App quit: stop hotkeys, the mic stream and workers before Python exits."""
+        self._preview_stop.set()
         self.hotkeys.stop()
+        self.recorder.close()  # an open PortAudio stream at exit crashes sounddevice's atexit hook
         self.cleaner.close()
         self._chunk_executor.shutdown(wait=False, cancel_futures=True)
+
+    def set_hotkeys_suspended(self, suspended: bool) -> None:
+        """Pause global dispatch while a shortcut recorder captures keys."""
+        self.hotkeys.set_suspended(suspended)
 
     def reload_hotkeys(self) -> None:
         s = self.db.get_all_settings()
         self.hotkeys.update_bindings(
             {
-                "hold": s.get("hotkey_hold", "alt+1"),
-                "toggle": s.get("hotkey_toggle", "alt+2"),
+                "hold": s.get("hotkey_hold", "ctrl+shift+space"),
+                "toggle": s.get("hotkey_toggle", "ctrl+2"),
                 "cancel": s.get("hotkey_cancel", "esc"),
-                "copy_last": s.get("hotkey_copy_last", "alt+3"),
-                "open_app": s.get("hotkey_open_app", "alt+shift+c"),
+                "copy_last": s.get("hotkey_copy_last", "ctrl+shift+f9"),
+                "open_app": s.get("hotkey_open_app", "ctrl+shift+f10"),
             }
         )
 
     def update_pill_mode(self, mode: str) -> None:
-        """Update pill mode from settings."""
+        """Pill mode: "dynamic" (Wave Only) or "live_preview" (Wave + Live Preview)."""
+        mode = "live_preview" if mode == "live_preview" else "dynamic"
         self._pill_mode = mode
+        self.db.set_setting("pill_mode", mode)
         if self._on_pill_mode_changed:
             self._on_pill_mode_changed(mode)
+        if mode == "live_preview" and not self.transcriber.model_loaded:
+            self.warmup_engine()  # the preview strip runs on local Parakeet
 
     def update_sound_cues(self, enabled: bool) -> None:
         """Update sound cues from settings."""
@@ -171,9 +245,41 @@ class CadenceController:
         if self._on_sound_cues_changed:
             self._on_sound_cues_changed(enabled)
 
-    def update_audio_device(self, device_index: int | None) -> None:
-        """Update the audio input device index immediately."""
-        self.recorder.set_device_index(device_index)
+    def save_pill_position(self, offset: tuple[int, int]) -> None:
+        """Persist the dragged pill spot (screen-relative, so it survives resolution changes)."""
+        self.db.set_setting("pill_position", f"{int(offset[0])},{int(offset[1])}")
+
+    def load_pill_position(self) -> tuple[int, int] | None:
+        raw = self.db.get_setting("pill_position", "").strip()
+        try:
+            x, y = (int(v) for v in raw.split(","))
+            return (x, y)
+        except ValueError:
+            return None
+
+    def reset_pill_position(self) -> None:
+        self.db.set_setting("pill_position", "bottom")
+        if self._on_pill_reset:
+            self._on_pill_reset()
+
+    def load_pill_edge(self) -> str:
+        raw = self.db.get_setting("pill_position", "").strip().lower()
+        return raw if raw in ("bottom", "top", "left", "right") else "bottom"
+
+    def move_pill_to_edge(self, edge: str) -> None:
+        """Persist the named dock edge and move the live pill there immediately."""
+        edge = str(edge).lower()
+        if edge not in ("bottom", "top", "left", "right"):
+            edge = "bottom"
+        self.db.set_setting("pill_position", edge)
+        if self._on_pill_edge is not None:
+            self._on_pill_edge(edge)
+        elif edge == "bottom" and self._on_pill_reset is not None:
+            self._on_pill_reset()
+
+    def update_audio_device(self, device_index: int | None, device_name: str | None = None) -> None:
+        """Switch microphones now (an active recording continues on the new mic)."""
+        self.recorder.set_device_index(device_index, device_name)
 
     def start_hold_recording(self) -> None:
         if self.recorder.is_recording:
@@ -186,36 +292,62 @@ class CadenceController:
         else:
             self._begin_recording(mode="toggle")
 
+    def _capture_focus(self, ready: threading.Event) -> None:
+        """Remember which app had focus when dictation started (UI Automation can be slow)."""
+        try:
+            focus = inspect_focused_window()
+            self._started_focus = focus
+            self._active_target_app = focus.app_name
+        except Exception:  # noqa: BLE001 - paste still falls back to a live inspection
+            _LOG.exception("focus capture failed")
+        finally:
+            ready.set()
+
     def _begin_recording(self, mode: str) -> None:
-        if not downloaded_models():
-            self.on_pill_state(
-                "error", "No model installed", "Download one in Models"
-            )
+        """Start dictation with the least possible delay before the first syllable is captured.
+
+        Order matters: (1) show the pill, (2) kick off focus capture in parallel, (3) open the
+        pre-validated mic stream. The mic's device index and native rate are cached
+        (``recorder.prepare``), so no ``sounddevice.query_devices()`` call happens here.
+        """
+        if effective_asr_provider(self.db.get_all_settings()) == "local" and not downloaded_models():
+            self.on_pill_state("error", "No model installed", "Download one in Models")
             if self._sound_cues_enabled:
                 play_cancel_error()
             return
+        label = "Hold · Listening" if mode == "hold" else "Toggle · Listening"
+        self.on_pill_state("recording", label, "Esc to cancel")  # queued to the UI thread: instant
         with self._chunk_lock:
             self._chunk_results.clear()
             self._chunk_futures.clear()
         self._active_mode = mode
-        focus = inspect_focused_window()
-        self._started_focus = focus
-        self._active_target_app = focus.app_name
+        self._started_focus = None
+        self._active_target_app = ""
+        self._focus_ready = threading.Event()
+        threading.Thread(target=self._capture_focus, args=(self._focus_ready,), name="CadenceFocus", daemon=True).start()
         try:
             self.recorder.start()
-            label = "Hold · Listening" if mode == "hold" else "Toggle · Listening"
-            self.on_pill_state("recording", label, "Esc to cancel")
-            # Play start sound cue
-            if self._sound_cues_enabled:
-                play_start_listening()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             self.on_pill_state("error", "Microphone unavailable", str(exc)[:60])
             if self._sound_cues_enabled:
                 play_cancel_error()
+            return
+        if self.recorder.used_fallback:
+            self.on_pill_state("recording", label, "Chosen mic not found · using default")
+            if self._on_toast is not None:
+                try:
+                    self._on_toast("Chosen microphone unavailable — using system default")
+                except Exception:  # noqa: BLE001 - toast must never break recording
+                    pass
+        self._start_live_preview()
+        if self._sound_cues_enabled:
+            play_start_listening()
 
     def cancel_recording(self) -> None:
         """Cancel via Escape — still saves the audio locally so user can 3-dot Retry if accidental."""
+        self._preview_stop.set()
         result = self.recorder.stop_and_save()
+        self._focus_ready.wait(0.5)
         if result is not None:
             self.db.create_transcription(
                 audio_path=str(result.audio_path),
@@ -231,10 +363,12 @@ class CadenceController:
             play_cancel_error()
 
     def stop_and_process(self) -> None:
+        self._preview_stop.set()
         result = self.recorder.stop_and_save()
         if result is None:
             self.on_pill_state("hidden", "", "")
             return
+        self._focus_ready.wait(0.5)
 
         entry_id = self.db.create_transcription(
             audio_path=str(result.audio_path),
@@ -244,7 +378,7 @@ class CadenceController:
             status="processing",
         )
         self.on_history_changed()
-        self.on_pill_state("processing", "Transcribing", "Parakeet v3 + Polish")
+        self.on_pill_state("processing", "Transcribing", self.engine_label().split(" · ")[0])
         threading.Thread(
             target=self._run_pipeline,
             args=(entry_id, result.audio_path, result, True),
@@ -310,11 +444,12 @@ class CadenceController:
                         tail.astype(np.float32) / 32768.0,
                         self.recorder.sample_rate,
                         settings,
+                        prompt=self._asr_prompt(),
                     )
                 raw_text = join_chunk_transcripts(results, tail_text)
             else:
                 # Retry path: only source is the 48h vaulted WAV on disk.
-                raw_text = self.transcriber.transcribe(audio_path, settings)
+                raw_text = self.transcriber.transcribe(audio_path, settings, prompt=self._asr_prompt())
             asr_ms = (time.perf_counter() - t_asr) * 1000
         except TranscriberError as exc:
             self._log_timing(asr_ms, 0.0, t_total_start)
@@ -347,7 +482,8 @@ class CadenceController:
                 play_cancel_error()
             return
 
-        dict_words = self.db.get_dictionary_words_list()
+        # User dictionary first, then built-in Cadence Brain terms (cleanup + Whisper hints).
+        dict_words = self.db.get_asr_hint_terms()
         entry = self.db.get_transcription(entry_id)
         target_app = entry.target_app if entry else ""
 
@@ -359,15 +495,16 @@ class CadenceController:
             settings=settings,
         )
         llm_ms = (time.perf_counter() - t_llm) * 1000
-        _LOG.info("Groq cleanup_ms=%.1f used_llm=%s", llm_ms, clean_res.used_llm)
+        _LOG.info("cleanup_ms=%.1f used_llm=%s provider=%s", llm_ms, clean_res.used_llm, clean_res.provider)
 
-        # Auto-learn new proper nouns / technical terms into dictionary
-        if (
-            clean_res.new_terms
-            and settings.get("auto_learn_dictionary", "true").lower() == "true"
-        ):
-            added = self.db.add_auto_learned_words(clean_res.new_terms)
-            if added:
+        # Learn new proper nouns / technical terms — ask first unless the user opted out.
+        suggestions: list[dict[str, str]] = []
+        if settings.get("auto_learn_dictionary", "true").lower() == "true":
+            if settings.get("ask_before_saving_words", "true").lower() == "true":
+                suggestions = self.pending_word_suggestions(
+                    clean_res.new_terms, clean_res.uncertain_terms, dict_words
+                )
+            elif clean_res.new_terms and self.db.add_auto_learned_words(clean_res.new_terms):
                 self.on_dictionary_changed()
 
         status = "completed" if (clean_res.used_llm or settings.get("llm_enabled", "true").lower() != "true") else "raw_only"
@@ -383,18 +520,23 @@ class CadenceController:
             error_message=clean_res.error,
         )
 
-        # Update lifetime stats (persists across 48h purge)
-        if word_count > 0 and recording_result and recording_result.duration_ms > 0:
-            self.db.update_lifetime_stats_on_dictation(
-                word_count, recording_result.duration_ms
-            )
-            self.on_history_changed()  # Refresh to show updated stats
+        # Update lifetime stats (persists across 48h purge) for both fresh
+        # dictations and first-time retries — never double-count a re-retry.
+        duration_ms = 0
+        if recording_result is not None:
+            duration_ms = recording_result.duration_ms
+        elif entry is not None and entry.status not in ("completed", "raw_only"):
+            duration_ms = entry.duration_ms
+        if word_count > 0 and duration_ms > 0:
+            self.db.update_lifetime_stats_on_dictation(word_count, duration_ms)
+            self.on_history_changed()  # Refresh feed + live stats cards
 
         self.db.purge_expired()
         self.on_history_changed()
 
         if should_paste:
             restore_cb = settings.get("paste_restore_clipboard", "true").lower() == "true"
+            self._focus_ready.wait(1.0)  # normally long done; only matters for very short taps
             focus_info = paste_text_if_focused(final_text, restore_clipboard=restore_cb, started_focus=self._started_focus)
             if focus_info.can_paste:
                 self.on_pill_state("done", "Pasted", f"{word_count} words")
@@ -413,6 +555,110 @@ class CadenceController:
                 play_done_pasted()
 
         self._log_timing(asr_ms, llm_ms, t_total_start)
+        if self._on_engine_changed and self.transcriber.last_engine:
+            # The engine that really ran (e.g. "Local Parakeet (CPU) (fallback)" on a 429).
+            self._on_engine_changed(self.transcriber.last_engine)
+        # Shown only after the paste so the card never interrupts dictation.
+        if suggestions and self._on_word_suggestions:
+            self._on_word_suggestions(suggestions)
+
+    # ------------------------------------------------------------------
+    # Ask-before-saving word learning
+    # ------------------------------------------------------------------
+    def pending_word_suggestions(
+        self,
+        new_terms: list[str],
+        uncertain_terms: list[dict[str, str]],
+        dictionary_words: list[str],
+    ) -> list[dict[str, str]]:
+        """Suggestions not already in the dictionary and not skipped this session."""
+        seen = {w.strip().lower() for entry in dictionary_words for w in (entry, *entry.split("->"))}
+        seen |= self._skipped_terms
+        out: list[dict[str, str]] = []
+        for word in new_terms:
+            if word.lower() not in seen:
+                seen.add(word.lower())
+                out.append({"kind": "new", "heard": word, "guess": word})
+        for item in uncertain_terms:
+            heard = item.get("heard", "")
+            if heard and heard.lower() not in seen:
+                seen.add(heard.lower())
+                out.append({"kind": "uncertain", "heard": heard, "guess": item.get("guess", "")})
+        return out
+
+    def accept_word(self, heard: str, word: str) -> list[str]:
+        """Yes/Save: store `word` (plus `heard -> word` when corrected) and refresh the UI."""
+        saved = self.db.confirm_learned_word(word, heard=heard)
+        self._skipped_terms.update(t.lower() for t in (heard, word) if t)
+        if saved:
+            self.on_dictionary_changed()
+        return saved
+
+    def skip_word(self, heard: str) -> None:
+        """No/Skip: don't save, and don't ask about this word again this session."""
+        if heard:
+            self._skipped_terms.add(heard.strip().lower())
+
+    def _asr_prompt(self) -> str:
+        """Hinglish + dictionary hint for cloud Whisper (ignored by local Parakeet)."""
+        return build_whisper_prompt(self.db.get_dictionary_words_list(), starter_priority_terms())
+
+    # ------------------------------------------------------------------
+    # Live Preview pill
+    # ------------------------------------------------------------------
+    def _start_live_preview(self) -> None:
+        self._preview_stop.set()  # end any previous preview loop
+        if self._pill_mode != "live_preview" or self._on_preview_text is None:
+            return
+        stop = threading.Event()
+        self._preview_stop = stop
+        threading.Thread(target=self._run_live_preview, args=(stop,), name="CadencePreview", daemon=True).start()
+
+    def _emit_preview(self, text: str, hint: bool = False) -> None:
+        try:
+            self._on_preview_text(text, hint)
+        except TypeError:  # older single-argument callbacks
+            self._on_preview_text(text)
+
+    def _run_live_preview(self, stop: threading.Event) -> None:
+        """Stream a live transcript into the pill while the user speaks.
+
+        Every PREVIEW_INTERVAL s the uncommitted audio (since the last pause-aligned commit)
+        is re-transcribed on local CPU Parakeet in this worker thread, so capture is never
+        blocked. Past PREVIEW_COMMIT_AFTER s, audio up to the quietest gap is committed and
+        its text frozen, keeping each pass short. Local only: a cloud call every 1.3 s
+        would exhaust Groq's rate limit. The final paste still uses the normal engine.
+        """
+        settings = dict(self.db.get_all_settings(), asr_provider="parakeet_onnx")
+        if not settings.get("parakeet_model_dir", "").strip() or not downloaded_models():
+            self._emit_preview(PREVIEW_NO_MODEL, True)
+            return
+        if not self.transcriber.model_loaded:
+            self._emit_preview(PREVIEW_LOADING, True)
+        rate = self.recorder.sample_rate
+        committed, commit_at, last = "", 0, ""
+        while not stop.wait(PREVIEW_INTERVAL) and self.recorder.is_recording:
+            audio, _ = self.recorder.samples_since(0)
+            window = audio[commit_at:]
+            if window.size < rate * 0.4:
+                continue
+            try:
+                if window.size > rate * PREVIEW_COMMIT_AFTER:
+                    cut = quietest_cut(window, rate, PREVIEW_COMMIT_MIN, PREVIEW_COMMIT_AFTER)
+                    piece = self.transcriber.transcribe_samples(window[:cut].astype(np.float32) / 32768.0, rate, settings)
+                    committed = f"{committed} {piece}".strip()
+                    commit_at += cut
+                    window = audio[commit_at:]
+                live = ""
+                if window.size >= rate * 0.4:
+                    live = self.transcriber.transcribe_samples(window.astype(np.float32) / 32768.0, rate, settings)
+            except Exception as exc:  # noqa: BLE001 - preview is best effort
+                _LOG.warning("live preview pass failed: %s", exc)
+                continue
+            text = f"{committed} {live}".strip()
+            if text and text != last and not stop.is_set():
+                last = text
+                self._emit_preview(text)
 
     def copy_last_transcription(self) -> TranscriptionEntry | None:
         entry = self.db.get_latest_transcription()

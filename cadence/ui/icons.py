@@ -34,6 +34,7 @@ class IconName(Enum):
     PLUS = "plus"
     TRASH = "trash"
     DOWNLOAD = "download"
+    EDIT = "edit"
     CHECK_CIRCLE = "check_circle"
     CLOUD = "cloud"
 
@@ -141,6 +142,12 @@ _SVG_PATHS = {
         '<polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/>'
         '</svg>'
     ),
+    IconName.EDIT: (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+        'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/>'
+        '</svg>'
+    ),
     IconName.DOWNLOAD: (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
         'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">'
@@ -245,9 +252,48 @@ def _get_icon_pixmap(icon_name: IconName, size: int = 48, color: Optional[str] =
     return pixmap
 
 
+# Pixel-exact renders for sidebar / toolbar icons: (name, px size, colour, stroke px, dpr) -> pixmap
+_CRISP_CACHE: dict[tuple, QPixmap] = {}
+
+
+def crisp_ink() -> str:
+    """Full-contrast icon ink: near-black on Warm Cream, near-white on Warm Espresso."""
+    return "#FAF8F5" if THEME.mode == ThemeMode.WARM_ESPRESSO else "#1C1917"
+
+
+def render_crisp_icon(icon_name: IconName, size: int, color: str, stroke_px: float, dpr: float = 1.0) -> QPixmap:
+    """Render an icon at exactly ``size`` px with a ``stroke_px`` wide line (device-pixel sharp).
+
+    The 24-unit SVG viewBox is scaled to the widget size and the stroke width is converted
+    so the on-screen line is the requested thickness (e.g. 1.7 px), with no extra margin
+    and no later down-scaling that would blur it.
+    """
+    key = (icon_name, size, color, round(stroke_px, 2), round(dpr, 2))
+    cached = _CRISP_CACHE.get(key)
+    if cached is not None:
+        return cached
+    svg = _SVG_PATHS.get(icon_name, _SVG_PATHS[IconName.HOME])
+    units = stroke_px * 24.0 / size
+    svg = svg.replace('stroke="currentColor"', f'stroke="{color}"').replace(
+        'stroke-width="1.6"', f'stroke-width="{units:.3f}"'
+    )
+    px = max(1, int(round(size * dpr)))
+    pixmap = QPixmap(px, px)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    QSvgRenderer(svg.encode("utf-8")).render(painter, QRectF(0, 0, px, px))
+    painter.end()
+    pixmap.setDevicePixelRatio(dpr)
+    _CRISP_CACHE[key] = pixmap
+    return pixmap
+
+
 def clear_icon_cache() -> None:
     """Drop all rendered pixmaps (call before re-tinting everything after a theme switch)."""
     _PIXMAP_CACHE.clear()
+    _CRISP_CACHE.clear()
 
 
 def theme_icon_ink(*, active: bool = False) -> str:
@@ -275,11 +321,13 @@ class IconWidget(QWidget):
         size: int = 24,
         color_getter: Optional[Callable[[], str]] = None,
         parent: Optional[QWidget] = None,
+        stroke_px: Optional[float] = None,
     ) -> None:
         super().__init__(parent)
         self._icon_name = icon_name
         self._size = size
         self._color_getter = color_getter
+        self._stroke_px = stroke_px  # set => pixel-exact crisp render at this line width
         self.setFixedSize(size, size)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
@@ -293,12 +341,21 @@ class IconWidget(QWidget):
         # a cached black/secondary pixmap painted over a dark surface.
         for cached_key in [k for k in _PIXMAP_CACHE if k[0] == self._icon_name]:
             _PIXMAP_CACHE.pop(cached_key, None)
+        for cached_key in [k for k in _CRISP_CACHE if k[0] == self._icon_name]:
+            _CRISP_CACHE.pop(cached_key, None)
         self._cached_pixmap = _get_icon_pixmap(self._icon_name, 48, color)
         self.update()
 
     def paintEvent(self, event) -> None:
         del event
         color = self.current_color()
+        if self._stroke_px is not None:
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            pm = render_crisp_icon(self._icon_name, self._size, color or crisp_ink(), self._stroke_px, self.devicePixelRatioF())
+            painter.drawPixmap(0, 0, pm)
+            painter.end()
+            return
         key = (self._icon_name, color)
         cached = _PIXMAP_CACHE.get(key)
         if cached is None:
@@ -322,14 +379,16 @@ def create_icon_widget(
     icon_name: IconName,
     size: int = 24,
     color_getter: Optional[Callable[[], str]] = None,
+    stroke_px: Optional[float] = None,
 ) -> IconWidget:
     """Factory for creating icon widgets."""
-    return IconWidget(icon_name, size, color_getter)
+    return IconWidget(icon_name, size, color_getter, stroke_px=stroke_px)
 
 
 # Convenience functions for specific sizes
 def nav_icon(name: IconName, color_getter: Optional[Callable[[], str]] = None) -> IconWidget:
-    return IconWidget(name, 24, color_getter or theme_icon_ink)
+    """Sidebar icon: crisp 18x18 glyph, 1.7px stroke, full-contrast ink (#1C1917 / #FAF8F5)."""
+    return IconWidget(name, 18, color_getter or crisp_ink, stroke_px=1.7)
 
 
 def action_icon(name: IconName, color_getter: Optional[Callable[[], str]] = None) -> IconWidget:

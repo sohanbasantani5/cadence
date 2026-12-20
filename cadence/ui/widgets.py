@@ -11,6 +11,7 @@ from typing import Callable
 
 from PySide6.QtCore import (
     Qt,
+    QPointF,
     Signal,
     QPropertyAnimation,
     QEasingCurve,
@@ -31,7 +32,9 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QFrame,
+    QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
     QMenu,
@@ -46,7 +49,36 @@ from PySide6.QtWidgets import (
     QApplication,
 )
 
-from cadence.config import THEME
+from cadence.config import THEME, ThemeMode
+
+import html as _html
+
+
+def highlight_matches(text: str, query: str) -> tuple[str, int]:
+    """Rich-text HTML for ``text`` with every case-insensitive match wrapped in a span.
+
+    The original text is always HTML-escaped first (segment by segment), so angle
+    brackets/quotes in transcripts can never break rendering. Returns
+    ``(html, match_count)``; empty query -> escaped text and 0.
+    """
+    q = (query or "").strip()
+    if not q:
+        return _html.escape(text), 0
+    if THEME.mode == ThemeMode.WARM_ESPRESSO:
+        style = "background-color: #78561A; color: #FAF8F5; border-radius: 3px; padding: 0 2px;"
+    else:
+        style = "background-color: #FDE68A; color: #1C1917; border-radius: 3px; padding: 0 2px;"
+    pattern = re.compile(re.escape(q), re.IGNORECASE)
+    parts: list[str] = []
+    last = 0
+    count = 0
+    for match in pattern.finditer(text):
+        parts.append(_html.escape(text[last:match.start()]))
+        parts.append(f'<span style="{style}">{_html.escape(match.group(0))}</span>')
+        last = match.end()
+        count += 1
+    parts.append(_html.escape(text[last:]))
+    return "".join(parts), count
 
 
 _SRT_TIMING_RE = re.compile(r"\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}")
@@ -94,6 +126,18 @@ def format_timestamp(ts: float) -> str:
     return dt.strftime("%b %d · ") + time_str
 
 
+def format_timestamp_parts(ts: float) -> tuple[str, str]:
+    """("12:25 AM", "Yesterday") — the day line is "" for today so rows stay clean."""
+    dt = datetime.fromtimestamp(ts)
+    now = datetime.now()
+    time_str = dt.strftime("%I:%M %p").lstrip("0")
+    if dt.date() == now.date():
+        return time_str, ""
+    if dt.date() == (now.date() - timedelta(days=1)):
+        return time_str, "Yesterday"
+    return time_str, dt.strftime("%b %d").replace(" 0", " ")
+
+
 def format_duration(ms: int) -> str:
     sec = max(1, round(ms / 1000.0))
     if sec < 60:
@@ -118,6 +162,38 @@ def format_number_compact(n: int) -> str:
 # ----------------------------------------------------------------------
 # SmoothToggleSwitch — animated pill toggle
 # ----------------------------------------------------------------------
+
+
+class StyledComboBox(QComboBox):
+    """QComboBox with a crisp painted chevron (never depends on a missing ::down-arrow image).
+
+    The arrow is a 1.6 px stroked V drawn with QPainter in the current theme's ink, so it is
+    visible in both Warm Cream and Warm Espresso and in frozen builds.
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMinimumHeight(40)
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        ink = QColor(THEME.text_secondary if not self.hasFocus() else THEME.text_primary)
+        pen = QPen(ink, 1.6)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        cx = self.width() - 18.0
+        cy = self.height() / 2.0
+        path = QPainterPath()
+        path.moveTo(cx - 5.0, cy - 2.5)
+        path.lineTo(cx, cy + 2.5)
+        path.lineTo(cx + 5.0, cy - 2.5)
+        p.drawPath(path)
+        p.end()
 
 
 class SmoothToggleSwitch(QWidget):
@@ -226,8 +302,146 @@ class SmoothToggleSwitch(QWidget):
 # ----------------------------------------------------------------------
 
 
+class FeedIconButton(QPushButton):
+    """30 px rounded button that paints a crisp 16x16 outline glyph (1.6 px stroke, round caps).
+
+    Glyphs are drawn with QPainter paths at device resolution, not scaled pixmaps or Unicode
+    characters, so they stay sharp on every DPI and in both themes. ``kind`` is one of
+    play / stop / copy / check / more.
+    """
+
+    SIZE = 30  # rounded hover button
+    GLYPH = 16  # glyph box inside it
+    STROKE = 1.6
+    RADIUS = 8.0
+
+    def __init__(self, kind: str, tooltip: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._kind = kind
+        self._emphasis = False  # Stop while audio plays: solid high-contrast chip
+        self.setObjectName("FeedActionBtn")
+        self.setFixedSize(self.SIZE, self.SIZE)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setToolTip(tooltip)
+
+    def kind(self) -> str:
+        return self._kind
+
+    def set_kind(self, kind: str, tooltip: str | None = None, emphasis: bool = False) -> None:
+        self._kind = kind
+        self._emphasis = emphasis
+        if tooltip is not None:
+            self.setToolTip(tooltip)
+        self.update()
+
+    def is_emphasis(self) -> bool:
+        return self._emphasis
+
+    def _ink(self) -> QColor:
+        if self._emphasis:
+            return QColor(THEME.accent_text)
+        if self._kind == "check":
+            return QColor(THEME.success)
+        if self.underMouse() or self.isDown():
+            return QColor(THEME.text_primary)
+        return QColor(theme_icon_ink(active=True))
+
+    def paintEvent(self, event) -> None:
+        del event
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        chip = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        if self._emphasis:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(THEME.accent))  # bold chip: never an empty beige circle
+            p.drawRoundedRect(chip, self.RADIUS, self.RADIUS)
+        elif self.isDown():
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(THEME.border_strong))
+            p.drawRoundedRect(chip, self.RADIUS, self.RADIUS)
+        elif self.underMouse():
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(THEME.surface_active))
+            p.drawRoundedRect(chip, self.RADIUS, self.RADIUS)
+        ink = self._ink()
+        # 18x18 glyph box centred in the button
+        g = self.GLYPH
+        box = QRectF((self.width() - g) / 2.0, (self.height() - g) / 2.0, g, g)
+        self._paint_glyph(p, box, ink)
+        p.end()
+
+    def _paint_glyph(self, p: QPainter, box: QRectF, ink: QColor) -> None:
+        x, y, w, h = box.x(), box.y(), box.width(), box.height()
+        pen = QPen(ink, self.STROKE)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        kind = self._kind
+        if kind == "play":
+            # Outline triangle (same 1.6 px weight as every other glyph), nudged right so it
+            # looks optically centred.
+            path = QPainterPath()
+            path.moveTo(x + w * 0.30, y + h * 0.16)
+            path.lineTo(x + w * 0.80, y + h * 0.50)
+            path.lineTo(x + w * 0.30, y + h * 0.84)
+            path.closeSubpath()
+            p.drawPath(path)
+        elif kind == "stop":
+            side = w * 0.46
+            rect = QRectF(x + (w - side) / 2, y + (h - side) / 2, side, side)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(ink)  # filled square
+            p.drawRoundedRect(rect, 2.2, 2.2)
+        elif kind == "copy":
+            # Back page: an open L (top + left edges only), so its strokes never cross the front.
+            r = 2.2
+            bx0, by0, bx1, by1 = x + w * 0.22, y + h * 0.20, x + w * 0.60, y + h * 0.58
+            back = QPainterPath()
+            back.moveTo(bx0, by1 - r)
+            back.lineTo(bx0, by0 + r)
+            back.quadTo(bx0, by0, bx0 + r, by0)
+            back.lineTo(bx1 - r, by0)
+            p.drawPath(back)
+            # Front page: filled with the hover background so it covers the L cleanly, then stroked.
+            fx0, fy0, fx1, fy1 = x + w * 0.38, y + h * 0.38, x + w * 0.80, y + h * 0.80
+            front = QPainterPath()
+            front.addRoundedRect(QRectF(fx0, fy0, fx1 - fx0, fy1 - fy0), r, r)
+            fill = QColor(THEME.surface_active) if self.underMouse() else QColor(THEME.surface)
+            p.setBrush(fill)
+            p.drawPath(front)
+        elif kind == "check":
+            path = QPainterPath()
+            path.moveTo(x + w * 0.24, y + h * 0.54)
+            path.lineTo(x + w * 0.43, y + h * 0.72)
+            path.lineTo(x + w * 0.78, y + h * 0.30)
+            p.drawPath(path)
+        else:  # "more": three dots
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(ink)
+            r = self.STROKE * 0.95
+            for fx in (0.14, 0.50, 0.86):
+                p.drawEllipse(QPointF(x + w * fx, y + h * 0.5), r, r)
+
+    def enterEvent(self, event) -> None:
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self.update()
+        super().leaveEvent(event)
+
+
 class HomeFeedCard(QFrame):
-    """Editorial flat row for Home feed with hover-reveal action bar."""
+    """Wispr-style flat history row: timestamp top-left, transcript, fixed right action bar.
+
+    Layout never changes on hover: the action bar always occupies ``ACTION_WIDTH`` px and
+    only its opacity animates (0 -> 1), so moving the mouse over rows can't reflow text.
+    """
+
+    ACTION_WIDTH = 108
+    TIME_WIDTH = 84
 
     def __init__(
         self,
@@ -238,147 +452,148 @@ class HomeFeedCard(QFrame):
         on_delete: Callable[[int], None],
         on_play: Callable[[str], bool],
         on_toast: Callable[[str], None] | None = None,
+        highlight_query: str = "",
     ) -> None:
         super().__init__()
         self.entry = entry
+        self._highlight_query = highlight_query
         self.setObjectName("FeedRow")
         self.setMouseTracking(True)
         self._hover = False
-        self._action_bar_visible = False
         self._on_toast = on_toast
         self._playing = False
         self._play_timer = QTimer(self)
         self._play_timer.setInterval(200)
         self._play_timer.timeout.connect(self._check_playback)
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-
-        # Main content row
-        content = QHBoxLayout()
+        content = QHBoxLayout(self)
         content.setSpacing(12)
-        content.setContentsMargins(16, 12, 16, 12)
+        content.setContentsMargins(16, 14, 12, 14)
 
-        # Left: timestamp + app tag (fixed ~90px)
-        left_col = QVBoxLayout()
-        left_col.setSpacing(2)
-        meta = QLabel(f"{format_timestamp(entry.created_at)}")
-        meta.setObjectName("FeedMeta")
-        left_col.addWidget(meta)
-
-        if entry.target_app:
-            app_tag = QLabel(entry.target_app.replace(".exe", ""))
-            app_tag.setObjectName("FeedAppTag")
-            left_col.addWidget(app_tag)
+        # Left: timestamp only, pinned to the top (no app-name badge).
+        time_str, day_str = format_timestamp_parts(entry.created_at)
         left_widget = QWidget()
-        left_widget.setLayout(left_col)
-        left_widget.setFixedWidth(90)
-        content.addWidget(left_widget)
+        left_col = QVBoxLayout(left_widget)
+        left_col.setContentsMargins(0, 0, 0, 0)
+        left_col.setSpacing(1)
+        meta = QLabel(time_str)
+        meta.setObjectName("FeedMeta")
+        left_col.addWidget(meta, 0, Qt.AlignmentFlag.AlignTop)
+        if day_str:
+            day = QLabel(day_str)
+            day.setObjectName("FeedDay")
+            left_col.addWidget(day, 0, Qt.AlignmentFlag.AlignTop)
+        left_col.addStretch(1)
+        left_widget.setFixedWidth(self.TIME_WIDTH)
+        content.addWidget(left_widget, 0, Qt.AlignmentFlag.AlignTop)
 
         # Center: transcript text (flexible)
         center_widget = QWidget()
         center_layout = QVBoxLayout(center_widget)
         center_layout.setContentsMargins(0, 0, 0, 0)
-        center_layout.setSpacing(2)
+        center_layout.setSpacing(4)
 
         if entry.display_text:
             body = QLabel(entry.display_text)
             body.setWordWrap(True)
             body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             body.setObjectName("FeedBody")
-            center_layout.addWidget(body)
+            if highlight_query.strip():
+                body.setTextFormat(Qt.TextFormat.RichText)
+                body.setText(highlight_matches(entry.display_text, highlight_query)[0])
         else:
             fallback = entry.error_message or "Audio saved locally. Click ⋯ → Retry Transcription to recover."
             body = QLabel(fallback)
             body.setWordWrap(True)
             body.setObjectName("FeedBodyRaw")
-            center_layout.addWidget(body)
+        center_layout.addWidget(body)
+        self._body = body
 
         if entry.error_message and entry.display_text:
             note = QLabel(entry.error_message)
             note.setWordWrap(True)
             note.setObjectName("FeedNote")
             center_layout.addWidget(note)
-
+        center_layout.addStretch(1)
         content.addWidget(center_widget, 1)
 
-        # Right: hover-reveal action bar
+        # Right: ALWAYS-reserved action bar (fixed 108 px); only its opacity changes.
         self._action_bar = QWidget()
-        self._action_bar.setFixedHeight(28)
-        self._action_bar.setVisible(False)
+        self._action_bar.setObjectName("FeedActions")
+        self._action_bar.setFixedWidth(self.ACTION_WIDTH)
+        self._action_bar.setFixedHeight(FeedIconButton.SIZE)
+        policy = self._action_bar.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self._action_bar.setSizePolicy(policy)
         action_layout = QHBoxLayout(self._action_bar)
-        action_layout.setContentsMargins(8, 0, 0, 0)
+        action_layout.setContentsMargins(0, 0, 0, 0)
         action_layout.setSpacing(6)
-        action_layout.addStretch()
+        action_layout.addStretch(1)
 
-        # Play button
-        self._play_btn = QPushButton()
-        self._play_btn.setFixedSize(28, 28)
-        self._play_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._play_btn.setObjectName("FeedActionBtn")
-        self._play_icon = IconWidget(IconName.PLAY, 15, theme_icon_ink)
-        self._play_icon.setParent(self._play_btn)
-        self._play_icon.move(6, 6)
+        self._play_btn = FeedIconButton("play", "Play saved audio")
         self._play_btn.clicked.connect(lambda: self._toggle_play(on_play))
-        self._play_btn.setToolTip("Play saved audio")
         action_layout.addWidget(self._play_btn)
 
-        # Copy button
-        self._copy_btn = QPushButton()
-        self._copy_btn.setFixedSize(28, 28)
-        self._copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._copy_btn.setObjectName("FeedActionBtn")
-        self._copy_icon = IconWidget(IconName.COPY, 15, theme_icon_ink)
-        self._copy_icon.setParent(self._copy_btn)
-        self._copy_icon.move(6, 6)
+        self._copy_btn = FeedIconButton("copy", "Copy transcript")
         self._copy_btn.clicked.connect(lambda: self._handle_copy(on_copy))
         action_layout.addWidget(self._copy_btn)
 
-        # More menu (three dots)
-        self._more_btn = QPushButton()
-        self._more_btn.setFixedSize(28, 28)
-        self._more_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._more_btn.setObjectName("FeedActionBtn")
-        self._more_icon = IconWidget(IconName.MORE, 15, theme_icon_ink)
-        self._more_icon.setParent(self._more_btn)
-        self._more_icon.move(8, 4)
+        self._more_btn = FeedIconButton("more", "More actions")
         self._more_btn.clicked.connect(lambda: self._open_menu(on_copy, on_retry, on_delete))
         action_layout.addWidget(self._more_btn)
 
-        content.addWidget(self._action_bar)
-        layout.addLayout(content)
+        self._fade = QGraphicsOpacityEffect(self._action_bar)
+        self._fade.setOpacity(0.0)
+        self._action_bar.setGraphicsEffect(self._fade)
+        self._fade_anim = QPropertyAnimation(self._fade, b"opacity", self)
+        self._fade_anim.setDuration(120)
+        self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._action_bar.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        content.addWidget(self._action_bar, 0, Qt.AlignmentFlag.AlignTop)
+
+    # ---- hover: fade only, never relayout ---------------------------------
+
+    def action_bar_revealed(self) -> bool:
+        return self._hover or self._playing
+
+    def _sync_action_bar(self) -> None:
+        show = self.action_bar_revealed()
+        self._action_bar.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, not show)
+        self._fade_anim.stop()
+        self._fade_anim.setStartValue(self._fade.opacity())
+        self._fade_anim.setEndValue(1.0 if show else 0.0)
+        self._fade_anim.start()
 
     def enterEvent(self, event) -> None:
         self._hover = True
-        self._action_bar.setVisible(True)
+        self._sync_action_bar()
         self.update()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:
         self._hover = False
-        self._action_bar.setVisible(False)
+        self._sync_action_bar()
         self.update()
         super().leaveEvent(event)
 
+    # ---- actions -------------------------------------------------------------
+
     def _handle_copy(self, on_copy: Callable[[str], None]) -> None:
-        if self.entry.display_text:
-            on_copy(self.entry.display_text)
-            self.update()
+        if not self.entry.display_text:
+            return
+        on_copy(self.entry.display_text)
+        # Brief check-mark confirmation on the button itself.
+        self._copy_btn.set_kind("check", "Copied")
+        QTimer.singleShot(1200, lambda: self._copy_btn.set_kind("copy", "Copy transcript"))
 
     def _set_playing_icon(self, playing: bool) -> None:
-        """Swap ▶ for ■ (and back) without leaking the old icon widget."""
+        """Play <-> Stop. While audio plays, Stop is a bold filled square on a solid chip."""
         self._playing = playing
-        old = self._play_icon
-        if old is not None:
-            old.setParent(None)
-            old.deleteLater()
-        name = IconName.STOP if playing else IconName.PLAY
-        self._play_icon = IconWidget(name, 15, theme_icon_ink)
-        self._play_icon.setParent(self._play_btn)
-        self._play_icon.move(6, 6)
-        self._play_btn.setToolTip("Stop playback" if playing else "Play saved audio")
-        self._play_btn.update()
+        if playing:
+            self._play_btn.set_kind("stop", "Stop playback", emphasis=True)
+        else:
+            self._play_btn.set_kind("play", "Play saved audio")
+        self._sync_action_bar()
 
     def _check_playback(self) -> None:
         from cadence.core.sounds import is_playing
@@ -466,12 +681,20 @@ class StatCard(QFrame):
         # Big number
         value_lbl = QLabel(value)
         value_lbl.setObjectName("StatNumber")
+        self._value_lbl = value_lbl
+        self._title = title
         layout.addWidget(value_lbl)
 
         if subtitle:
             sub_lbl = QLabel(subtitle)
             sub_lbl.setObjectName("StatLabel")
             layout.addWidget(sub_lbl)
+
+    def set_value(self, value: str) -> None:
+        self._value_lbl.setText(value)
+
+    def value_text(self) -> str:
+        return self._value_lbl.text()
 
 
 # ----------------------------------------------------------------------
@@ -519,11 +742,19 @@ class DictionaryImportDialog(QDialog):
         file_row.addWidget(browse_btn)
         layout.addLayout(file_row)
 
-        self.extract_words_cb = QCheckBox("Extract individual words from .srt dialogue")
-        self.extract_words_cb.setChecked(True)
+        # Pill switch in a rounded row, same control as Settings.
+        self.extract_words_cb = SmoothToggleSwitch(True)
         self.extract_words_cb.setObjectName("ImportSrtWords")
         self.extract_words_cb.toggled.connect(lambda: self._reparse_current())
-        layout.addWidget(self.extract_words_cb)
+        srt_row = QFrame()
+        srt_row.setObjectName("ToggleRow")
+        srt_h = QHBoxLayout(srt_row)
+        srt_h.setContentsMargins(14, 10, 14, 10)
+        srt_title = QLabel("Extract individual words from .srt dialogue")
+        srt_title.setObjectName("ToggleTitle")
+        srt_h.addWidget(srt_title, 1)
+        srt_h.addWidget(self.extract_words_cb, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(srt_row)
 
         self._current_path: str = ""
 
@@ -673,8 +904,39 @@ class DictionaryImportDialog(QDialog):
 # ----------------------------------------------------------------------
 
 
+class _DictIconButton(QPushButton):
+    """28 px dictionary row action (Edit / Pin / Delete) drawing a crisp 15 px, 1.6 px-stroke icon."""
+
+    def __init__(self, icon: IconName, tooltip: str, kind: str) -> None:
+        super().__init__()
+        self._icon = icon
+        self.setFixedSize(28, 28)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setObjectName("DictActionBtn")
+        self.setProperty("kind", kind)
+        self.setToolTip(tooltip)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)  # QSS draws the hover chip
+        from cadence.ui.icons import crisp_ink, render_crisp_icon
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        color = THEME.recording if (self.property("kind") == "delete" and self.underMouse()) else crisp_ink()
+        size = 15
+        pm = render_crisp_icon(self._icon, size, color, 1.6, self.devicePixelRatioF())
+        p.drawPixmap((self.width() - size) // 2, (self.height() - size) // 2, pm)
+        p.end()
+
+
 class DictionaryRow(QFrame):
-    """Clean dictionary row with hover-reveal Pin/Delete actions."""
+    """Dictionary row: word, category badge and hover actions (Edit / Pin / Delete).
+
+    Edit works inline: click the pencil or double-click the row. The word becomes a text box
+    pre-filled with the current entry (a phonetic rule is written ``heard -> corrected``).
+    Enter or the check saves, Esc or the cross cancels.
+    """
 
     def __init__(
         self,
@@ -682,31 +944,50 @@ class DictionaryRow(QFrame):
         *,
         on_pin: Callable[[int], None],
         on_delete: Callable[[int], None],
+        on_edit: Callable[[int, str], str | None] | None = None,
+        highlight_query: str = "",
     ) -> None:
         super().__init__()
         self.word = word
+        self._highlight_query = highlight_query
         self.setObjectName("RowCard")
         self.setMouseTracking(True)
         self._hover = False
+        self._editing = False
+        self._on_edit = on_edit
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(16, 10, 16, 10)
         layout.setSpacing(12)
 
-        # Word text
-        word_lbl = QLabel(word.word)
-        word_lbl.setObjectName("DictWord")
-        layout.addWidget(word_lbl)
+        # Word text (swapped for an inline editor while editing)
+        self._word_lbl = QLabel(word.word)
+        self._word_lbl.setObjectName("DictWord")
+        if highlight_query.strip():
+            self._word_lbl.setTextFormat(Qt.TextFormat.RichText)
+            self._word_lbl.setText(highlight_matches(word.word, highlight_query)[0])
+        layout.addWidget(self._word_lbl)
+
+        self._editor = QLineEdit(word.word)
+        self._editor.setObjectName("DictEditInput")
+        self._editor.setPlaceholderText("word, or heard -> corrected")
+        self._editor.setVisible(False)
+        self._editor.returnPressed.connect(self._commit_edit)
+        self._editor.installEventFilter(self)
+        layout.addWidget(self._editor, 1)
+
+        self._error_lbl = QLabel("")
+        self._error_lbl.setObjectName("DictEditError")
+        self._error_lbl.setVisible(False)
+        layout.addWidget(self._error_lbl)
 
         # Category badge
         is_auto = word.category == "auto"
-        tag_text = "Auto-Learned" if is_auto else "Custom"
-        tag = QLabel(tag_text)
-        tag.setObjectName("DictTag")
-        tag.setProperty("category", "auto" if is_auto else "custom")
-        layout.addWidget(tag)
+        self._tag = QLabel("Auto-Learned" if is_auto else "Custom")
+        self._tag.setObjectName("DictTag")
+        self._tag.setProperty("category", "auto" if is_auto else "custom")
+        layout.addWidget(self._tag)
 
-        # Sparkle for auto-learned
         if is_auto:
             sparkle = QLabel("✦")
             sparkle.setObjectName("DictSparkle")
@@ -714,14 +995,19 @@ class DictionaryRow(QFrame):
 
         layout.addStretch()
 
-        # Hover action buttons
+        # Actions: Edit, Pin (auto-learned only), Delete
+        self._edit_btn = _DictIconButton(IconName.EDIT, "Edit word", "edit")
+        self._edit_btn.clicked.connect(self.begin_edit)
+        self._edit_btn.setVisible(False)
+        layout.addWidget(self._edit_btn)
+
         self._pin_btn = QPushButton()
         self._pin_btn.setFixedSize(28, 28)
         self._pin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._pin_btn.setVisible(False)
         self._pin_btn.setObjectName("DictActionBtn")
         self._pin_btn.setProperty("kind", "pin")
-        # Pin icon (simplified - use pushpin-like)
+        self._pin_btn.setToolTip("Keep as a custom word" if is_auto else "Already a custom word")
         pin_lbl = QLabel("📌")
         pin_lbl.setStyleSheet("font-size: 12px;")
         pin_lbl.setParent(self._pin_btn)
@@ -732,29 +1018,101 @@ class DictionaryRow(QFrame):
             self._pin_btn.setEnabled(False)
         layout.addWidget(self._pin_btn)
 
-        self._del_btn = QPushButton()
-        self._del_btn.setFixedSize(28, 28)
-        self._del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._del_btn = _DictIconButton(IconName.TRASH, "Delete word", "delete")
         self._del_btn.setVisible(False)
-        self._del_btn.setObjectName("DictActionBtn")
-        self._del_btn.setProperty("kind", "delete")
-        del_icon = IconWidget(IconName.TRASH, 14, theme_icon_ink)
-        del_icon.setParent(self._del_btn)
-        del_icon.move(7, 7)
         self._del_btn.clicked.connect(lambda: on_delete(word.id))
         layout.addWidget(self._del_btn)
 
+        # While editing: Save (check) and Cancel (cross)
+        self._save_btn = _DictIconButton(IconName.CHECK, "Save (Enter)", "save")
+        self._save_btn.setVisible(False)
+        self._save_btn.clicked.connect(self._commit_edit)
+        layout.addWidget(self._save_btn)
+        self._cancel_btn = _DictIconButton(IconName.CLOSE, "Cancel (Esc)", "cancel")
+        self._cancel_btn.setVisible(False)
+        self._cancel_btn.clicked.connect(self.cancel_edit)
+        layout.addWidget(self._cancel_btn)
+
+    # ---- editing -----------------------------------------------------------
+
+    def is_editing(self) -> bool:
+        return self._editing
+
+    def begin_edit(self) -> None:
+        if self._editing or self._on_edit is None:
+            return
+        self._editing = True
+        self._editor.setText(self.word.word)
+        self._error_lbl.setVisible(False)
+        self._word_lbl.setVisible(False)
+        self._tag.setVisible(False)
+        self._editor.setVisible(True)
+        for btn in (self._edit_btn, self._pin_btn, self._del_btn):
+            btn.setVisible(False)
+        self._save_btn.setVisible(True)
+        self._cancel_btn.setVisible(True)
+        self._editor.setFocus()
+        self._editor.selectAll()
+
+    def cancel_edit(self) -> None:
+        if not self._editing:
+            return
+        self._end_edit()
+
+    def _end_edit(self) -> None:
+        self._editing = False
+        self._editor.setVisible(False)
+        self._error_lbl.setVisible(False)
+        self._word_lbl.setVisible(True)
+        self._tag.setVisible(True)
+        self._save_btn.setVisible(False)
+        self._cancel_btn.setVisible(False)
+        if self._hover:
+            self._set_actions_visible(True)
+
+    def _commit_edit(self) -> None:
+        if not self._editing or self._on_edit is None:
+            return
+        text = " ".join(self._editor.text().split())
+        if text == self.word.word:  # nothing changed
+            self._end_edit()
+            return
+        error = self._on_edit(self.word.id, text)
+        if error:  # keep the editor open and say why
+            self._error_lbl.setText(error)
+            self._error_lbl.setVisible(True)
+            self._editor.setFocus()
+            return
+        # On success the page refreshes and rebuilds this row with the new word.
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self._editor and event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+            self.cancel_edit()
+            return True
+        return super().eventFilter(obj, event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.begin_edit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    # ---- hover ---------------------------------------------------------------
+
+    def _set_actions_visible(self, visible: bool) -> None:
+        for btn in (self._edit_btn, self._pin_btn, self._del_btn):
+            btn.setVisible(visible and not self._editing)
+
     def enterEvent(self, event) -> None:
         self._hover = True
-        self._pin_btn.setVisible(True)
-        self._del_btn.setVisible(True)
+        self._set_actions_visible(True)
         self.update()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:
         self._hover = False
-        self._pin_btn.setVisible(False)
-        self._del_btn.setVisible(False)
+        self._set_actions_visible(False)
         self.update()
         super().leaveEvent(event)
 
@@ -902,32 +1260,141 @@ class TranscriptionCard(QFrame):
 
 
 class ShortcutRecorderButton(QPushButton):
-    """Click to record any keyboard shortcut combo (e.g. Win+1, Alt+2, Ctrl+Space)."""
+    """Click, then press a key combination to rebind a shortcut.
+
+    * Click -> capture mode: "Press new shortcut…" with a highlighted border.
+    * A combination is checked by ``validator`` (returns an error message or None); a valid
+      one is emitted through ``shortcut_changed`` and shown, an invalid one through
+      ``shortcut_rejected`` (capture continues so another try is immediate).
+    * Esc cancels capture, unless ``allow_escape`` (the Cancel action itself binds Esc; click
+      the button again or click elsewhere to leave capture there).
+    """
 
     shortcut_changed = Signal(str)
+    shortcut_rejected = Signal(str)
 
-    def __init__(self, initial_shortcut: str) -> None:
+    PROMPT = "Press new shortcut..."
+    _MODIFIER_KEYS = None  # filled lazily (needs Qt enums)
+
+    def __init__(
+        self,
+        initial_shortcut: str,
+        *,
+        allow_escape: bool = False,
+        validator: Callable[[str], str | None] | None = None,
+        on_capture_started: Callable[[], None] | None = None,
+        on_capture_stopped: Callable[[], None] | None = None,
+    ) -> None:
         super().__init__(self._format_display(initial_shortcut))
+        self._recording = False  # before any setter that can dispatch event()
         self.setObjectName("KeycapButton")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setToolTip("Click, then press the new key combination")
         self._shortcut = initial_shortcut
         self._recording = False
-        self.clicked.connect(self._start_recording)
+        self._allow_escape = allow_escape
+        self._validator = validator
+        self._on_capture_started = on_capture_started
+        self._on_capture_stopped = on_capture_stopped
+        self.clicked.connect(self._on_clicked)
+
+    # ---- public API --------------------------------------------------------
+
+    def shortcut(self) -> str:
+        return self._shortcut
+
+    def is_recording(self) -> bool:
+        return self._recording
+
+    def set_shortcut(self, spec: str) -> None:
+        """Show ``spec`` without emitting a change (used to sync other copies of this button)."""
+        self._shortcut = spec
+        if not self._recording:
+            self.setText(self._format_display(spec))
+
+    def cancel_recording(self) -> None:
+        if not self._recording:
+            return
+        self._stop_capture()
+        self.setText(self._format_display(self._shortcut))
+
+    # ---- capture ------------------------------------------------------------
+
+    def _on_clicked(self) -> None:
+        if self._recording:  # second click leaves capture
+            self.cancel_recording()
+        else:
+            self._start_recording()
 
     def _start_recording(self) -> None:
         self._recording = True
         self.setProperty("recording", "true")
         self.style().unpolish(self)
         self.style().polish(self)
-        self.setText("Press keys…")
+        self.setText(self.PROMPT)
+        self.setFocus()
         self.grabKeyboard()
+        if self._on_capture_started is not None:
+            self._on_capture_started()
+
+    def _stop_capture(self) -> None:
+        self._recording = False
+        self.releaseKeyboard()
+        if self._on_capture_stopped is not None:
+            self._on_capture_stopped()
+        self.setProperty("recording", "false")
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def focusOutEvent(self, event) -> None:
+        if self._recording:
+            self.cancel_recording()
+        super().focusOutEvent(event)
+
+    def focusNextPrevChild(self, next_: bool) -> bool:
+        return False if self._recording else super().focusNextPrevChild(next_)
+
+    def event(self, ev) -> bool:
+        # Let Tab / Esc reach keyPressEvent instead of moving focus or closing the dialog.
+        if getattr(self, "_recording", False) and ev.type() == QEvent.Type.ShortcutOverride:
+            ev.accept()
+            return True
+        return super().event(ev)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if not self._recording:
             super().keyPressEvent(event)
             return
-
         key = event.key()
+        if key in (Qt.Key.Key_Control, Qt.Key.Key_Shift, Qt.Key.Key_Alt, Qt.Key.Key_Meta, Qt.Key.Key_AltGr):
+            self.setText(self._format_display("+".join(self._modifier_parts(event) + [""])) + " …")
+            return  # modifier alone: wait for the main key
+        name = self._key_name(event)
+        mods = self._modifier_parts(event)
+        if name == "esc" and not mods and not self._allow_escape:
+            self.cancel_recording()  # Esc = cancel capture
+            event.accept()
+            return
+        if not name:
+            self.shortcut_rejected.emit("That key can't be used as a shortcut.")
+            event.accept()
+            return
+        spec = "+".join([*mods, name])
+        error = self._validator(spec) if self._validator else None
+        if error:
+            self.setText(self.PROMPT)
+            self.shortcut_rejected.emit(error)
+            event.accept()
+            return
+        self._stop_capture()
+        self._shortcut = spec
+        self.setText(self._format_display(spec))
+        self.shortcut_changed.emit(spec)
+        event.accept()
+
+    @staticmethod
+    def _modifier_parts(event: QKeyEvent) -> list[str]:
         mods = event.modifiers()
         parts: list[str] = []
         if mods & Qt.KeyboardModifier.ControlModifier:
@@ -938,30 +1405,20 @@ class ShortcutRecorderButton(QPushButton):
             parts.append("shift")
         if mods & Qt.KeyboardModifier.MetaModifier:
             parts.append("win")
+        return parts
 
-        key_name = self._qt_key_to_name(key)
-        if key_name and key_name not in parts:
-            parts.append(key_name)
+    @classmethod
+    def _key_name(cls, event: QKeyEvent) -> str | None:
+        """Name of the pressed (non-modifier) key. The native virtual-key is preferred: Qt
+        reports Shift+2 as '@' on some layouts, but the VK is always the physical '2'."""
+        from cadence.core.hotkeys import vk_to_key_name
 
-        if not parts:
-            return
-
-        # Wait for a non-modifier trigger unless user explicitly taps Escape
-        if key_name is None and key not in (Qt.Key.Key_Meta,):
-            return
-
-        spec = "+".join(parts)
-        self._finish_recording(spec)
-
-    def _finish_recording(self, spec: str) -> None:
-        self.releaseKeyboard()
-        self._recording = False
-        self._shortcut = spec
-        self.setProperty("recording", "false")
-        self.style().unpolish(self)
-        self.style().polish(self)
-        self.setText(self._format_display(spec))
-        self.shortcut_changed.emit(spec)
+        vk = int(event.nativeVirtualKey() or 0)
+        if vk:
+            name = vk_to_key_name(vk)
+            if name:
+                return name
+        return cls._qt_key_to_name(event.key())
 
     @staticmethod
     def _format_display(spec: str) -> str:

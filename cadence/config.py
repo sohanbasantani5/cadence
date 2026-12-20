@@ -55,19 +55,21 @@ def get_cadence_logger(name: str) -> logging.Logger:
 DEFAULT_SETTINGS: dict[str, str] = {
     # Retention (hours) — 48 hours = 2 days so late-night work survives till morning
     "retention_hours": "48",
-    # Shortcuts (user can bind any combo, including Win+1/2/3 or Alt+1/2)
-    "hotkey_hold": "alt+1",
+    # Shortcuts: no Alt (menu bars blur the chat box) and no Win (Start menu / virtual-desktop
+    # shortcuts) and nothing Chrome or Windows already binds.
+    "hotkey_hold": "ctrl+shift+space",
     "hotkey_toggle": "ctrl+2",
     "hotkey_cancel": "esc",
-    "hotkey_copy_last": "alt+3",
-    "hotkey_open_app": "alt+shift+c",
-    # ASR Engine: parakeet_onnx | parakeet_http | cloud_openai
-    "asr_provider": "parakeet_onnx",
+    "hotkey_copy_last": "ctrl+shift+f9",
+    "hotkey_open_app": "ctrl+shift+f10",
+    # ASR Engine: auto (Groq Whisper first when a Groq key exists, local Parakeet fallback)
+    # | parakeet_onnx (local only, offline) | parakeet_http | cloud_openai (legacy = auto)
+    "asr_provider": "auto",
     "parakeet_model_name": "nemo-parakeet-tdt-0.6b-v3",
     "parakeet_model_dir": "",
     "parakeet_http_url": "http://127.0.0.1:8000/v1/audio/transcriptions",
     "asr_cloud_url": "https://api.groq.com/openai/v1/audio/transcriptions",
-    "asr_cloud_model": "whisper-large-v3-turbo",
+    "asr_cloud_model": "whisper-large-v3",  # best on slow speech / Hinglish; turbo = lowest latency
     "asr_cloud_api_key": "",
     # Which of the 3 local English models is active
     "asr_model_id": "parakeet_v3",
@@ -77,15 +79,23 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "llm_model": "openai/gpt-oss-20b",
     "llm_api_key": "",
     "auto_learn_dictionary": "true",
-    # Audio & Behavior
+    "ask_before_saving_words": "true",  # confirm each new word before it enters the dictionary
+    # Cleanup fallback chain: Groq (llm_*) -> OpenRouter -> Gemini on 429/5xx/timeout
+    "openrouter_api_key": "",
+    "openrouter_model": "openrouter/free",
+    "gemini_api_key": "",
+    "gemini_model": "gemini-2.5-flash",
+    # Audio & Behavior — empty index + Auto-Follow name = Windows default input, resolved per recording
     "audio_device_index": "",
+    "audio_device_name": "System Default (Auto-Follow)",
     "sample_rate": "16000",
     "paste_restore_clipboard": "true",
     "launch_at_startup": "true",  # ON by default per spec
     # UI & Experience
     "theme": "warm_cream",  # "warm_cream" (default) or "warm_espresso"
     "sound_cues": "true",  # ON by default per spec
-    "pill_mode": "dynamic",  # "dynamic" or "static"
+    "pill_position": "",  # "x,y" offset of the dragged pill from the primary screen's top-left; "" = bottom-center
+    "pill_mode": "dynamic",  # "dynamic" (Wave Only) or "live_preview" (Wave + Live Preview)
     "user_name": "",  # Display name for welcome greeting (empty = first run)
     # First-run onboarding
     "onboarding_complete": "false",

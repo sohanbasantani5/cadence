@@ -1,44 +1,179 @@
-"""Pluggable ASR transcriber defaulting to local NVIDIA Parakeet TDT 0.6B v3."""
+"""Pluggable ASR: local CPU Parakeet TDT 0.6B v3 (default) or Groq Whisper for Hinglish."""
 
 from __future__ import annotations
 
 import threading
-import logging
 import os
-import sys
 import tempfile
 import wave
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 import httpx
 import numpy as np
 from cadence.config import get_cadence_logger
+from cadence.core.dsp import MIN_CLIP_SECONDS, TARGET_RATE, pad_for_local, preprocess_for_asr, resample
 from cadence.core.hardware import record_execution_providers
 
 _LOG = get_cadence_logger(__name__)
 
+# Groq Whisper models offered in Settings -> Engine & AI.
+# large-v3 (32 decoder layers) is the default: clearly better on slow speech, Indian English and
+# Hinglish, and still sub-second on Groq. turbo stays selectable for the lowest latency.
+WHISPER_MODELS = ("whisper-large-v3", "whisper-large-v3-turbo")
 
-def _prepare_cuda_dlls() -> None:
-    site = Path(sys.prefix) / "Lib" / "site-packages" / "nvidia"
-    directories = list(site.glob("*/bin")) if site.is_dir() else []
-    # Frozen build: --collect-binaries nvidia lands under _MEIPASS\nvidia\*\bin
-    frozen_root = Path(getattr(sys, "_MEIPASS", "") or "") / "nvidia"
-    if frozen_root.is_dir():
-        directories.extend(frozen_root.glob("*/bin"))
-    # msvc-runtime ships its redistributable DLLs beside the Python packages.
-    directories.append(site.parent)
-    for directory in directories:
-        os.environ["PATH"] = str(directory) + os.pathsep + os.environ.get("PATH", "")
-        if hasattr(os, "add_dll_directory"):
-            try:
-                os.add_dll_directory(str(directory))
-            except OSError:
-                pass
+# Roman-Hinglish + tech vocabulary that nudges Whisper toward Latin-script
+# Hinglish and correct domain spellings. Whisper only reads ~224 prompt tokens.
+_WHISPER_BASE_HINT = (
+    "Hinglish aur English, Roman script only. Jahan tak mujhe pata hai, theek hai, "
+    "jab, aur, hum, haan, chalte hai, matlab. huggingface.co, github.com, "
+    "npm run dev, Udyam, Muse AI."
+)
+WHISPER_PROMPT_MAX = 480
+
+# Whisper's known silence-outro hallucinations (trained on subtitled video). Dropped only
+# when they make up the whole transcript or sit at the tail of a low-energy stretch.
+PHANTOM_PHRASES = (
+    "thank you for watching",
+    "thanks for watching",
+    "please subscribe",
+    "like and subscribe",
+    "subtitles by",
+    "transcribed by",
+    "amara.org",
+    "mbc news",
+)
+NO_SPEECH_MAX = 0.65  # segments above this are silence Whisper invented
+AVG_LOGPROB_MIN = -1.0  # segments below this are low-confidence guesses
+
+
+def strip_phantom_phrases(text: str, *, tail_only_quiet: bool = False) -> str:
+    """Remove known outro hallucinations.
+
+    A phrase is removed only when it is the entire transcript, or (tail_only_quiet=True) the last
+    sentence of a quiet clip. Real speech that merely contains the words is left alone.
+    """
+    cleaned = text.strip()
+    body = cleaned.rstrip(" .!?")
+    lower = body.lower()
+    for phrase in PHANTOM_PHRASES:
+        if lower == phrase:
+            return ""
+        if tail_only_quiet and lower.endswith(phrase):
+            return body[: len(body) - len(phrase)].rstrip(" ,.;")
+    return cleaned
+
+
+def text_from_verbose(payload: dict) -> str:
+    """Join kept segments of a verbose_json response; drop no-speech and low-confidence ones.
+
+    Falls back to the plain ``text`` field when the response has no segment scores.
+    """
+    segments = payload.get("segments")
+    if not isinstance(segments, list) or not segments:
+        return str(payload.get("text", "")).strip()
+    kept: list[str] = []
+    for seg in segments:
+        if not isinstance(seg, dict):
+            continue
+        if float(seg.get("no_speech_prob", 0.0) or 0.0) > NO_SPEECH_MAX:
+            continue
+        if float(seg.get("avg_logprob", 0.0) or 0.0) < AVG_LOGPROB_MIN:
+            continue
+        kept.append(str(seg.get("text", "")).strip())
+    return " ".join(t for t in kept if t).strip()
+
+
+def build_whisper_prompt(dictionary_words: Iterable[str] = (), priority_terms: Iterable[str] = ()) -> str:
+    """Compact Roman-Hinglish hint (<= 480 chars): base phrases, then the user's own words, then
+    the built-in top terms, each added whole until the cap is reached."""
+    prompt = _WHISPER_BASE_HINT
+    for raw in (*dictionary_words, *priority_terms):
+        # Phonetic rules are stored as "heard -> corrected"; Whisper needs the target.
+        term = raw.split("->")[-1].strip()
+        if not term or term.lower() in prompt.lower():
+            continue
+        candidate = f"{prompt} {term},"
+        if len(candidate) > WHISPER_PROMPT_MAX:
+            continue  # a long term may not fit; shorter ones still can
+        prompt = candidate
+    return prompt.rstrip(",")
+
+
+def _clip_is_quiet(path: Path, threshold_dbfs: float = -45.0) -> bool:
+    """True when the clip's loudest 20 ms frames are still quiet, i.e. mostly silence."""
+    try:
+        with wave.open(str(path), "rb") as wf:
+            frames, rate = wf.readframes(wf.getnframes()), wf.getframerate()
+        x = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+        frame = max(1, int(rate * 0.02))
+        count = x.size // frame
+        if count == 0:
+            return True
+        rms = np.sqrt(np.mean(x[: count * frame].reshape(count, frame) ** 2, axis=1) + 1e-12)
+        peak_db = 20 * np.log10(float(np.max(rms)) + 1e-12)
+        return peak_db < threshold_dbfs
+    except Exception:  # noqa: BLE001 - unknown audio: never strip
+        return False
 
 
 class TranscriberError(RuntimeError):
     """Raised when transcription fails (audio remains saved locally for Retry)."""
+
+
+# asr_provider values: "auto" (default: Groq Whisper first, local Parakeet fallback),
+# "parakeet_onnx" (local only, offline), "cloud_openai" (legacy name for auto),
+# "parakeet_http" (self-hosted Parakeet server).
+ENGINE_GROQ = "Groq Whisper (Cloud)"
+ENGINE_LOCAL = "Local Parakeet (CPU)"
+ENGINE_HTTP = "Parakeet HTTP server"
+
+
+def groq_asr_key(settings: dict[str, str]) -> str:
+    """Dedicated ASR key, else the saved Groq cleanup key (never logged)."""
+    key = settings.get("asr_cloud_api_key", "").strip()
+    url = settings.get("asr_cloud_url", "https://api.groq.com/openai/v1/audio/transcriptions")
+    if not key and "groq" in url and "groq" in (settings.get("llm_base_url", "") or "groq"):
+        key = settings.get("llm_api_key", "").strip()
+    return key
+
+
+def effective_asr_provider(settings: dict[str, str]) -> str:
+    """Which engine runs first: "cloud" whenever a Groq key exists (unless local-only), else "local"."""
+    provider = settings.get("asr_provider", "auto").strip().lower() or "auto"
+    if provider == "parakeet_http":
+        return "http"
+    if provider == "parakeet_onnx":
+        return "local"
+    return "cloud" if groq_asr_key(settings) else "local"
+
+
+def active_engine_label(settings: dict[str, str]) -> str:
+    """User-facing name of the engine that will transcribe the next dictation."""
+    kind = effective_asr_provider(settings)
+    if kind == "cloud":
+        model = settings.get("asr_cloud_model", WHISPER_MODELS[0]) or WHISPER_MODELS[0]
+        return f"{ENGINE_GROQ} · {model}"
+    if kind == "http":
+        return ENGINE_HTTP
+    return ENGINE_LOCAL
+
+
+def _load_onnx_model(model_name: str, model_dir: str, quantization: str | None):
+    """Load Parakeet with onnxruntime's CPU provider (slim build, no CUDA)."""
+    import onnx_asr
+
+    kwargs: dict[str, object] = {"path": model_dir, "providers": ["CPUExecutionProvider"]}
+    if quantization:
+        kwargs["quantization"] = quantization
+    model = onnx_asr.load_model(model_name, **kwargs)
+    asr = getattr(model, "asr", None)
+    sessions = [getattr(asr, name, None) for name in ("_encoder", "_decoder_joint")] if asr else []
+    loaded = [s.get_providers() for s in sessions if s is not None and hasattr(s, "get_providers")]
+    _LOG.info("Parakeet ONNX execution providers: %s", loaded or "unknown")
+    if loaded:
+        record_execution_providers(loaded)
+    return model
 
 
 class Transcriber:
@@ -49,68 +184,31 @@ class Transcriber:
         self._onnx_model: Any = None
         self._loaded_model_key: tuple[str, str, str | None] | None = None
         self._warmup_done = False
+        # Engine that produced the most recent transcript (for the UI indicator).
+        self.last_engine = ""
+
+    @property
+    def model_loaded(self) -> bool:
+        return self._onnx_model is not None
 
     def warmup(self, settings: dict[str, str]) -> None:
-        """Pre-load Parakeet v3 INT8 ONNX model and run a dummy inference to compile CUDA kernels in VRAM."""
+        """Pre-load Parakeet v3 and run a dummy inference so the first dictation is fast.
+
+        Always called from a background thread (never the UI thread).
+        """
         if self._warmup_done:
-            return
-        provider = settings.get("asr_provider", "parakeet_onnx").strip().lower()
-        if provider != "parakeet_onnx":
             return
         model_dir = settings.get("parakeet_model_dir", "").strip()
         if not model_dir or not Path(model_dir).is_dir():
             return
-        model_name = settings.get("parakeet_model_name", "nemo-parakeet-tdt-0.6b-v3").strip()
-        quantization = "int8" if (Path(model_dir) / "encoder-model.int8.onnx").is_file() else None
-        key = (model_name, model_dir, quantization)
-
-        with self._lock:
-            try:
-                _prepare_cuda_dlls()
-                import onnxruntime
-                preload = getattr(onnxruntime, "preload_dlls", None)
-                if callable(preload):
-                    preload()
-                import onnx_asr
-
-                kwargs = {"path": model_dir}
-                kwargs["providers"] = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-                if quantization:
-                    kwargs["quantization"] = quantization
-                self._onnx_model = onnx_asr.load_model(model_name, **kwargs)
-                self._loaded_model_key = key
-                asr = getattr(self._onnx_model, "asr", None)
-                sessions = [getattr(asr, name, None) for name in ("_encoder", "_decoder_joint")] if asr else []
-                loaded = [session.get_providers() for session in sessions if session is not None and hasattr(session, "get_providers")]
-                _LOG.info("Parakeet ONNX execution providers (warmup): %s", loaded or "unknown")
-                if loaded:
-                    record_execution_providers(loaded)
-
-                # Run a dummy 0.5s silent inference to compile CUDA kernels
-                rate = 16000
-                dummy_samples = np.zeros(int(rate * 0.5), dtype=np.int16)
-                import tempfile as _tempfile
-                fd, name = _tempfile.mkstemp(suffix=".wav")
-                os.close(fd)
-                dummy_path = Path(name)
-                try:
-                    import wave as _wave
-                    with _wave.open(str(dummy_path), "wb") as wf:
-                        wf.setnchannels(1)
-                        wf.setsampwidth(2)
-                        wf.setframerate(rate)
-                        wf.writeframes(dummy_samples.tobytes())
-                    _ = self._onnx_model.recognize(str(dummy_path))
-                finally:
-                    dummy_path.unlink(missing_ok=True)
-
-                self._warmup_done = True
-                _LOG.info("Parakeet v3 warmup complete")
-            except Exception as exc:
-                _LOG.warning("Parakeet v3 warmup failed (will lazy-load on first use): %s", exc)
-                # Reset so first real request tries again
-                self._onnx_model = None
-                self._loaded_model_key = None
+        try:
+            model = self._ensure_model(settings)
+            _ = _flatten_result(model.recognize(np.zeros(8000, dtype=np.float32), sample_rate=16000))
+            self._warmup_done = True
+            _LOG.info("Parakeet v3 warmup complete")
+        except Exception as exc:
+            _LOG.warning("Parakeet v3 warmup failed (will lazy-load on first use): %s", exc)
+            self.reset()
 
     def reset(self) -> None:
         """Drop the cached model so a newly downloaded/activated model is used."""
@@ -136,37 +234,14 @@ class Transcriber:
             if self._onnx_model is not None and self._loaded_model_key == key:
                 return self._onnx_model
             try:
-                _prepare_cuda_dlls()
-                import onnxruntime
-
-                preload = getattr(onnxruntime, "preload_dlls", None)
-                if callable(preload):
-                    preload()
-                import onnx_asr
+                import onnx_asr  # noqa: F401
             except ImportError as exc:
                 raise TranscriberError(
                     "onnx-asr is not installed. Run install_windows.bat first."
                 ) from exc
-
             try:
-                kwargs: dict[str, object] = {"path": model_dir}
-                kwargs["providers"] = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-                if quantization:
-                    kwargs["quantization"] = quantization
-                self._onnx_model = onnx_asr.load_model(model_name, **kwargs)
+                self._onnx_model = _load_onnx_model(model_name, model_dir, quantization)
                 self._loaded_model_key = key
-                asr = getattr(self._onnx_model, "asr", None)
-                sessions = [
-                    getattr(asr, name, None) for name in ("_encoder", "_decoder_joint")
-                ] if asr else []
-                loaded = [
-                    session.get_providers()
-                    for session in sessions
-                    if session is not None and hasattr(session, "get_providers")
-                ]
-                _LOG.info("Parakeet ONNX execution providers: %s", loaded or "unknown")
-                if loaded:
-                    record_execution_providers(loaded)
             except Exception as exc:
                 raise TranscriberError(f"Failed to load local speech model: {exc}") from exc
             return self._onnx_model
@@ -176,27 +251,37 @@ class Transcriber:
         samples: np.ndarray,
         sample_rate: int,
         settings: dict[str, str],
+        *,
+        prompt: str = "",
     ) -> str:
         """Recognize a float32 numpy waveform directly from RAM — no WAV roundtrip."""
-        provider = settings.get("asr_provider", "parakeet_onnx").strip().lower()
         waveform = np.asarray(samples, dtype=np.float32).flatten()
-        if waveform.size == 0:
+        # Keep single words ("Figma", "Yes"): only sub-0.25 s key taps are ignored.
+        if waveform.size < int(sample_rate * MIN_CLIP_SECONDS):
             return ""
-        if provider != "parakeet_onnx":
-            # HTTP providers still need a file; write one in a temp location.
+        if sample_rate != TARGET_RATE:
+            waveform = resample(np.clip(waveform * 32767, -32768, 32767).astype(np.int16), sample_rate).astype(np.float32) / 32768.0
+            sample_rate = TARGET_RATE
+        # High-pass + noise gate + trim + soft-voice gain before any engine sees it.
+        cleaned = preprocess_for_asr(waveform, sample_rate)
+        if cleaned.size < sample_rate * 0.05:
+            return ""  # nothing but silence
+        if effective_asr_provider(settings) != "local":
+            # HTTP providers need a file; write one in a temp location.
             fd, name = tempfile.mkstemp(suffix=".wav")
             os.close(fd)
             path = Path(name)
             try:
                 from cadence.core.audio import save_pcm16_wav
 
-                save_pcm16_wav(path, waveform, sample_rate)
-                return self.transcribe(path, settings)
+                save_pcm16_wav(path, np.clip(cleaned * 32767, -32768, 32767).astype(np.int16), sample_rate)
+                return self.transcribe(path, settings, prompt=prompt, preprocessed=True)
             finally:
                 path.unlink(missing_ok=True)
 
         model = self._ensure_model(settings)
-        normalized = normalize_waveform(waveform)
+        self.last_engine = ENGINE_LOCAL
+        normalized = pad_for_local(cleaned, sample_rate)
         try:
             try:
                 result = model.recognize(normalized, sample_rate=sample_rate)
@@ -207,34 +292,70 @@ class Transcriber:
             raise TranscriberError(f"Parakeet v3 inference failed: {exc}") from exc
         return _flatten_result(result)
 
-    def transcribe(self, audio_path: Path, settings: dict[str, str]) -> str:
+    def transcribe(
+        self,
+        audio_path: Path,
+        settings: dict[str, str],
+        *,
+        prompt: str = "",
+        preprocessed: bool = False,
+    ) -> str:
         if not audio_path.exists():
             raise TranscriberError(f"Audio file not found: {audio_path}")
 
-        provider = settings.get("asr_provider", "parakeet_onnx").strip().lower()
-        if provider == "parakeet_onnx":
+        provider = effective_asr_provider(settings)
+        if provider == "local":
             return self._transcribe_parakeet_onnx(audio_path, settings)
-        if provider == "parakeet_http":
+        if provider == "http":
+            self.last_engine = ENGINE_HTTP
             return self._transcribe_http(
                 audio_path,
                 url=settings.get("parakeet_http_url", "http://127.0.0.1:8000/v1/audio/transcriptions"),
                 model=settings.get("parakeet_model_name", "nvidia/parakeet-tdt-0.6b-v3"),
                 api_key="",
             )
-        if provider == "cloud_openai":
-            api_key = settings.get("asr_cloud_api_key", "").strip()
+        return self._transcribe_cloud(audio_path, settings, prompt, preprocessed)
+
+    def _transcribe_cloud(
+        self, audio_path: Path, settings: dict[str, str], prompt: str, preprocessed: bool = False
+    ) -> str:
+        """Groq Whisper with a Hinglish prompt; falls back to local CPU Parakeet on any failure."""
+        url = settings.get("asr_cloud_url", "https://api.groq.com/openai/v1/audio/transcriptions")
+        api_key = groq_asr_key(settings)
+        cleaned_path: Path | None = None
+        try:
             if not api_key:
                 raise TranscriberError("Cloud ASR API key is missing in Engine settings.")
-            return self._transcribe_http(
-                audio_path,
-                url=settings.get("asr_cloud_url", "https://api.groq.com/openai/v1/audio/transcriptions"),
-                model=settings.get("asr_cloud_model", "whisper-large-v3-turbo"),
+            prompt = prompt or build_whisper_prompt()
+            if not preprocessed:  # vault/Retry files: same cleanup as live audio
+                cleaned_path = _normalize_and_trim(audio_path)
+            text = self._transcribe_http(
+                cleaned_path or audio_path,
+                url=url,
+                model=settings.get("asr_cloud_model", WHISPER_MODELS[0]),
                 api_key=api_key,
+                prompt=prompt,
             )
-        raise TranscriberError(f"Unknown ASR provider: {provider}")
+            # Whisper sometimes echoes the prompt back on silence.
+            if len(text) > 20 and text.rstrip(".") in prompt:
+                text = ""
+            # Outro hallucinations: whole-transcript or tail-of-quiet-clip only.
+            text = strip_phantom_phrases(text, tail_only_quiet=_clip_is_quiet(cleaned_path or audio_path))
+            self.last_engine = ENGINE_GROQ
+            return text
+        except TranscriberError as exc:
+            if not settings.get("parakeet_model_dir", "").strip():
+                raise
+            # Lazy: the local model is only loaded now, on the first fallback.
+            _LOG.warning("cloud ASR failed (%s) — falling back to local Parakeet", exc)
+            text = self._transcribe_parakeet_onnx(audio_path, settings)
+            self.last_engine = f"{ENGINE_LOCAL} (fallback)"
+            return text
+        finally:
+            if cleaned_path is not None and cleaned_path != audio_path:
+                cleaned_path.unlink(missing_ok=True)
 
     def _transcribe_parakeet_onnx(self, audio_path: Path, settings: dict[str, str]) -> str:
-        model_name = settings.get("parakeet_model_name", "nemo-parakeet-tdt-0.6b-v3").strip()
         model_dir = settings.get("parakeet_model_dir", "").strip()
         if not model_dir:
             raise TranscriberError(
@@ -242,50 +363,13 @@ class Transcriber:
             )
         if not Path(model_dir).is_dir():
             raise TranscriberError(f"Local Parakeet model folder not found: {model_dir}")
-        model_path = Path(model_dir)
-        quantization = "int8" if (model_path / "encoder-model.int8.onnx").is_file() else None
-        key = (model_name, model_dir, quantization)
+        model = self._ensure_model(settings)
+        self.last_engine = ENGINE_LOCAL
 
-        with self._lock:
-            if self._onnx_model is None or self._loaded_model_key != key:
-                try:
-                    _prepare_cuda_dlls()
-                    import onnxruntime
-                    preload = getattr(onnxruntime, "preload_dlls", None)
-                    if callable(preload):
-                        preload()
-                    import onnx_asr
-                except ImportError as exc:
-                    raise TranscriberError(
-                        "onnx-asr is not installed. Install with: pip install onnx-asr[gpu,hub] "
-                        "or switch ASR Provider to 'parakeet_http' / 'cloud_openai'."
-                    ) from exc
-
-                try:
-                    kwargs = {"path": model_dir}
-                    kwargs["providers"] = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-                    if quantization:
-                        kwargs["quantization"] = quantization
-                    self._onnx_model = onnx_asr.load_model(model_name, **kwargs)
-                    self._loaded_model_key = key
-                    asr = getattr(self._onnx_model, "asr", None)
-                    sessions = [getattr(asr, name, None) for name in ("_encoder", "_decoder_joint")] if asr else []
-                    loaded = [session.get_providers() for session in sessions if session is not None and hasattr(session, "get_providers")]
-                    _LOG.info("Parakeet ONNX execution providers: %s", loaded or "unknown")
-                    if loaded:
-                        record_execution_providers(loaded)
-                except Exception as exc:
-                    raise TranscriberError(f"Failed to load local Parakeet v3 model: {exc}") from exc
-
-            model = self._onnx_model
-
-        # Normalize gain for soft-voice sensitivity, then trim silence with 150ms padding
+        # High-pass + noise gate + trim + soft-voice gain (resampled to 16 kHz if needed)
         normalized_path = _normalize_and_trim(audio_path)
         try:
-            result = model.recognize(str(normalized_path))
-            if isinstance(result, list):
-                return " ".join(str(x).strip() for x in result if str(x).strip()).strip()
-            return str(result).strip()
+            return _flatten_result(model.recognize(str(normalized_path)))
         except Exception as exc:
             raise TranscriberError(f"Parakeet v3 inference failed: {exc}") from exc
         finally:
@@ -293,19 +377,24 @@ class Transcriber:
                 normalized_path.unlink(missing_ok=True)
 
     @staticmethod
-    def _transcribe_http(audio_path: Path, *, url: str, model: str, api_key: str) -> str:
+    def _transcribe_http(audio_path: Path, *, url: str, model: str, api_key: str, prompt: str = "") -> str:
         headers: dict[str, str] = {}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+        data = {"model": model, "response_format": "verbose_json", "temperature": 0.0}
+        if prompt:
+            data["prompt"] = prompt[:WHISPER_PROMPT_MAX]
         try:
             with audio_path.open("rb") as fh:
                 files = {"file": (audio_path.name, fh, "audio/wav")}
-                data = {"model": model, "response_format": "json"}
                 resp = httpx.post(url, headers=headers, files=files, data=data, timeout=45.0)
             resp.raise_for_status()
             payload = resp.json()
-            return str(payload.get("text", "")).strip()
+            if not isinstance(payload, dict):
+                return ""
+            return text_from_verbose(payload)
         except httpx.HTTPError as exc:
+            # Covers timeouts, connection errors and HTTP 429/5xx.
             raise TranscriberError(f"ASR network error: {exc}") from exc
         except Exception as exc:
             raise TranscriberError(f"ASR response parse error: {exc}") from exc
@@ -361,42 +450,27 @@ def _trim_silence(audio_path: Path, padding_ms: int = 150) -> Path:
 
 
 def _normalize_and_trim(audio_path: Path) -> Path:
-    """Apply gentle gain normalization then trim silence with 150ms padding."""
+    """Run the pre-ASR DSP chain on a WAV file; returns a temp 16 kHz WAV (or the input on error)."""
     try:
-        import numpy as np
-        import wave
-        from cadence.core.audio import normalize_gain
-
         with wave.open(str(audio_path), "rb") as src:
             frames, rate, channels = src.readframes(src.getnframes()), src.getframerate(), src.getnchannels()
-            samples = np.frombuffer(frames, dtype=np.int16)
-            if channels > 1:
-                samples = samples.reshape(-1, channels).mean(axis=1)
-
-        # Normalize gain for soft-voice sensitivity
-        normalized = normalize_gain(samples, target_peak=0.75, max_gain=6.0)
-
-        # Convert back to int16
-        pcm = np.clip(normalized * 32767.0, -32768, 32767).astype(np.int16)
-
-        # Write normalized audio to temp file, then trim silence
+        samples = np.frombuffer(frames, dtype=np.int16)
+        if channels > 1:
+            samples = samples.reshape(-1, channels).mean(axis=1).astype(np.int16)
+        if rate != TARGET_RATE:
+            samples = resample(samples, rate)
+        cleaned = preprocess_for_asr(samples, TARGET_RATE)
+        if cleaned.size == 0:
+            return audio_path
+        pcm = np.clip(cleaned * 32767.0, -32768, 32767).astype(np.int16)
         fd, name = tempfile.mkstemp(suffix=".wav")
         os.close(fd)
-        norm_path = Path(name)
-        with wave.open(str(norm_path), "wb") as out:
+        out_path = Path(name)
+        with wave.open(str(out_path), "wb") as out:
             out.setnchannels(1)
             out.setsampwidth(2)
-            out.setframerate(rate)
+            out.setframerate(TARGET_RATE)
             out.writeframes(pcm.tobytes())
-
-        # Trim with 150ms padding
-        trimmed = _trim_silence(norm_path, padding_ms=150)
-
-        # Clean up normalized file if different from trimmed
-        if norm_path != trimmed:
-            norm_path.unlink(missing_ok=True)
-
-        return trimmed
-    except Exception:
-        # Fallback to original trimming if normalization fails
+        return out_path
+    except Exception:  # noqa: BLE001 - fall back to the original trimming
         return _trim_silence(audio_path, padding_ms=150)
