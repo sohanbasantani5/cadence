@@ -35,7 +35,7 @@ final class AudioRecorder: ObservableObject {
         try session.setCategory(
             .playAndRecord,
             mode: .default,
-            options: [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers]
+            options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers]
         )
         try session.setActive(true, options: .notifyOthersOnDeactivation)
 
