@@ -235,10 +235,23 @@ def main() -> int:
     app.setQuitOnLastWindowClosed(False)
     app.setWindowIcon(create_cadence_icon())
 
+    # Linux (Mint/Ubuntu) gets the Fusion style so buttons, scrollbars and the pill
+    # toggles render identically to the Windows build instead of the GTK-ish default.
+    is_linux = sys.platform.startswith("linux")
+    if is_linux:
+        app.setStyle("Fusion")
+
     # Register fonts AFTER QApplication is created, then set the exact family as
     # the application-wide default (heads, labels, buttons, transcripts).
     satoshi_family = _register_fonts()
-    app.setFont(QFont(satoshi_family, 10))
+    if is_linux:
+        # Satoshi ships with the app; Inter / Sans Serif cover any glyph it lacks.
+        ui_font = QFont()
+        ui_font.setFamilies(["Satoshi", "Inter", "Sans Serif"])
+        ui_font.setPointSize(10)
+        app.setFont(ui_font)
+    else:
+        app.setFont(QFont(satoshi_family, 10))
     get_cadence_logger("cadence.main").info("UI font family: %s", satoshi_family)
 
     # --- Single-instance guard ---------------------------------------------

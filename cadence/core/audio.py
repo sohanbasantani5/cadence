@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 import time
 import uuid
@@ -153,7 +154,7 @@ def candidate_rates(native: float | int | None) -> list[int]:
 class AudioRecorder:
     """Captures mono audio at the mic's native rate, resampled live to 16 kHz for ASR.
 
-    Opening a WASAPI device at a rate it doesn't run at fails with "Invalid sample rate",
+    Opening a device at an unsupported rate can fail (e.g. WASAPI "Invalid sample rate"),
     so the stream always opens at a rate the device accepts and ``StreamResampler``
     converts each block. Everything downstream (chunks, previews, WAV vault) is 16 kHz.
     """
@@ -206,7 +207,11 @@ class AudioRecorder:
 
     @staticmethod
     def list_input_devices(refresh: bool = False) -> list[tuple[int, str]]:
-        """Return only active WASAPI input devices, excluding virtual/mirror devices."""
+        """Return active microphone input devices, excluding virtual/mirror/loopback devices.
+
+        On Windows this prefers WASAPI devices to avoid duplicate MME/DirectSound entries.
+        On Linux/macOS it accepts PulseAudio/PipeWire/ALSA/CoreAudio inputs.
+        """
         if sd is None:
             return []
         if refresh:
@@ -217,10 +222,17 @@ class AudioRecorder:
                 if int(dev.get("max_input_channels", 0)) <= 0:
                     continue
                 name = str(dev.get("name", f"Device {idx}"))
-                # Only include WASAPI devices on Windows
-                if "WASAPI" not in _hostapi_name(dev):
-                    continue
+                host = _hostapi_name(dev)
+                host_lower = host.lower()
                 name_lower = name.lower()
+                if sys.platform == "win32":
+                    # Only include WASAPI devices on Windows to avoid duplicates.
+                    if "wasapi" not in host_lower:
+                        continue
+                else:
+                    # Exclude monitor/loopback sources from the mic picker; meeting capture handles those.
+                    if "monitor" in name_lower or "loopback" in name_lower:
+                        continue
                 excluded_keywords = [
                     "stereo mix",
                     "pc speaker",
@@ -289,7 +301,7 @@ class AudioRecorder:
         return self._plan
 
     def current_default_device_name(self) -> str:
-        """Name of Windows' current default input device ('' if it cannot be queried)."""
+        """Name of the system's current default input device ('' if it cannot be queried)."""
         if sd is None:
             return ""
         try:
@@ -316,10 +328,11 @@ class AudioRecorder:
                     return idx
             if self.device_name:
                 for i, dev in enumerate(devices):
+                    host = _hostapi_name(dev).lower()
                     if (
                         str(dev.get("name", "")) == self.device_name
                         and int(dev.get("max_input_channels", 0)) > 0
-                        and "WASAPI" in _hostapi_name(dev)
+                        and (sys.platform != "win32" or "wasapi" in host)
                     ):
                         return i
             if attempt == 0 and not _refresh_portaudio():

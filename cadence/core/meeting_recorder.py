@@ -1,13 +1,13 @@
-"""Local meeting recorder: mic (+ Windows loopback when available), 5-minute WAV chunks.
+"""Local meeting recorder: mic (+ system loopback when available), 5-minute WAV chunks.
 
-Audio streams to ``%APPDATA%\\Cadence\\meetings\\<meeting_id>\\chunk_NNN.wav`` as it is
-captured, so multi-hour meetings stay light on RAM and nothing is lost if the app
-closes mid-meeting. Falls back to mic-only with a status note when system-audio
-loopback is unavailable on the current device.
+Audio streams to ``<app-data>/meetings/<meeting_id>/chunk_NNN.wav`` as it is captured,
+so multi-hour meetings stay light on RAM and nothing is lost if the app closes mid-meeting.
+Falls back to mic-only with a status note when system-audio loopback is unavailable.
 """
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 import wave
@@ -37,7 +37,7 @@ class MeetingChunk:
 
 
 class MeetingRecorder:
-    """Records mic (+ loopback mix when available) into rolling 16 kHz WAV chunks."""
+    """Records mic (+ system loopback mix when available) into rolling 16 kHz WAV chunks."""
 
     def __init__(
         self,
@@ -105,7 +105,11 @@ class MeetingRecorder:
     # ---- device discovery ---------------------------------------------------
 
     def detect_loopback(self) -> int | None:
-        """Index of a WASAPI loopback input device, if this system exposes one."""
+        """Index of a system-audio loopback/monitor input device, if one exists.
+
+        Windows: WASAPI loopback devices.
+        Linux: PipeWire/PulseAudio monitor sources (name contains 'monitor').
+        """
         if sd is None:
             return None
         try:
@@ -115,14 +119,23 @@ class MeetingRecorder:
             return None
         for idx, dev in enumerate(devices):
             name = str(dev.get("name", ""))
-            if "loopback" not in name.lower():
-                continue
+            name_lower = name.lower()
             try:
                 host = str(hostapis[int(dev.get("hostapi", -1))].get("name", ""))
             except Exception:  # noqa: BLE001
                 host = ""
-            if "WASAPI" in host and int(dev.get("max_input_channels", 0)) > 0:
-                return idx
+            host_lower = host.lower()
+            if int(dev.get("max_input_channels", 0)) <= 0:
+                continue
+            if sys.platform == "win32":
+                if "loopback" in name_lower and "wasapi" in host_lower:
+                    return idx
+            else:
+                # PipeWire/PulseAudio expose monitor sources (e.g. "*.monitor").
+                if "monitor" in name_lower and ("pulse" in host_lower or "pipewire" in host_lower or "alsa" in host_lower or host_lower == ""):
+                    return idx
+                if "loopback" in name_lower:
+                    return idx
         return None
 
     def _open_stream(self, device: int | None, *, loopback: bool):

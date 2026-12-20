@@ -12,7 +12,7 @@ from enum import Enum
 def get_app_data_dir() -> Path:
     r"""Return %APPDATA%\Cadence on Windows, ~/Library/Application Support/Cadence on macOS, or ~/.local/share/Cadence on Linux."""
     import sys
-    if os.name == "nt":
+    if sys.platform == "win32":
         base = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
     elif sys.platform == "darwin":
         base = Path.home() / "Library" / "Application Support"

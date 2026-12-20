@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import replace
 
 from cadence.config import THEME, ThemeMode, ui_font_family
@@ -67,7 +68,11 @@ def build_stylesheet(theme_mode: ThemeMode = ThemeMode.WARM_CREAM) -> str:
     # Single global face for every heading, label, button, numeral and transcript.
     # JetBrains Mono stays reserved for timestamps/keycaps via font_mono.
     family = ui_font_family()
-    font_stack = f'"{family}", "Plus Jakarta Sans", "Inter", "Segoe UI", sans-serif'
+    if sys.platform.startswith("linux"):
+        # Linux Mint / Ubuntu: no Segoe UI; Inter then the generic sans is the fallback.
+        font_stack = f'"{family}", "Inter", "Sans Serif", sans-serif'
+    else:
+        font_stack = f'"{family}", "Plus Jakarta Sans", "Inter", "Segoe UI", sans-serif'
     t = replace(base, font_ui=font_stack, font_display=font_stack, font_body=font_stack)
 
     # Scrollbar thumb colours (track itself is fully transparent — see sub-control rules below).

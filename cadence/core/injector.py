@@ -202,6 +202,11 @@ def _inspect_linux_window() -> FocusInfo:  # pragma: no cover - Linux live
         except Exception:
             pass
     is_term = app_name.lower() in TERMINAL_EXECUTABLES
+    if not is_term and len(app_name) >= 4:
+        # /proc/<pid>/comm truncates to 15 chars: "gnome-terminal-server" arrives as
+        # "gnome-terminal-", so match the truncated name against known terminals too.
+        comm = app_name.lower()
+        is_term = any(term.startswith(comm) for term in TERMINAL_EXECUTABLES)
     can_paste = bool(app_name and app_name.lower() not in {"cadence", "python3", "python"})
     return FocusInfo(
         can_paste=can_paste,

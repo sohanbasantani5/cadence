@@ -1,4 +1,4 @@
-name: Build Cadence Installers (macOS DMG + Linux DEB)
+name: Build Cadence Installers (Windows EXE + Linux DEB + macOS DMG)
 
 on:
   workflow_dispatch:
@@ -6,9 +6,61 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: write
+
 jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install CPU-only dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+      - name: Build Cadence.exe (CPU-only, windowed)
+        run: pyinstaller --noconfirm --clean Cadence.spec
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+      - name: Compile Cadence-Setup-v3.exe
+        run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" cadence_installer.iss'
+      - name: Verify single-file installer
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'dist\Cadence-Setup-v3.exe')) { throw 'Cadence-Setup-v3.exe was not produced' }
+          Get-Item 'dist\Cadence-Setup-v3.exe' | Select-Object Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Cadence-Setup-v3.exe
+          path: dist/Cadence-Setup-v3.exe
+          if-no-files-found: error
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build cadence-linux-mint-v3.0.0_amd64.deb
+        run: bash packaging/linux/build_deb.sh
+      - name: Verify .deb
+        run: |
+          test -f dist/cadence-linux-mint-v3.0.0_amd64.deb
+          dpkg-deb --info dist/cadence-linux-mint-v3.0.0_amd64.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cadence-linux-mint-v3.0.0_amd64.deb
+          path: dist/cadence-linux-mint-v3.0.0_amd64.deb
+          if-no-files-found: error
+
   build-macos:
     runs-on: macos-15
+    # Unsigned DMG: never let macOS signing/notarization block the other two.
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -16,25 +68,34 @@ jobs:
           python-version: '3.11'
       - name: Build Cadence-macOS.dmg
         run: |
-          chmod +x build_mac.sh
-          ./build_mac.sh
+          if [ -f build_mac.sh ]; then
+            chmod +x build_mac.sh
+            ./build_mac.sh
+          else
+            echo "No macOS build script - skipping." >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
-          name: Cadence-macOS-DMG
+          name: Cadence-macOS.dmg
           path: dist/Cadence-macOS.dmg
+          if-no-files-found: warn
 
-  build-linux:
-    runs-on: ubuntu-22.04
+  release:
+    # Runs on tag pushes only, after the three installers are built.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-linux, build-macos]
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/download-artifact@v4
         with:
-          python-version: '3.11'
-      - name: Build Cadence-Linux-Mint.deb
-        run: |
-          chmod +x build_linux_deb.sh
-          ./build_linux_deb.sh
-      - uses: actions/upload-artifact@v4
+          path: release-assets
+          merge-multiple: true
+      - name: List release assets
+        run: ls -la release-assets
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
         with:
-          name: Cadence-Linux-Mint-DEB
-          path: dist/*.deb
+          files: release-assets/*
+          generate_release_notes: true
+          fail_on_unmatched_files: false

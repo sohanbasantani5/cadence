@@ -1,8 +1,9 @@
-PySide6>=6.7.0
+# Cadence on Linux Mint / Ubuntu (X11) — CPU-only runtime, no CUDA / NVIDIA.
+PySide6-Essentials>=6.7.0
 sounddevice>=0.4.7
 numpy>=1.26.0
 httpx>=0.27.0
 pyperclip>=1.9.0
 pynput>=1.7.7
 onnx-asr[cpu,hub]>=0.6.0
-Pillow>=10.0.0
+onnxruntime>=1.20.0
