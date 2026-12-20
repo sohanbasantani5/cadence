@@ -266,7 +266,7 @@ class TestNvidiaNimChain(unittest.TestCase):
     def test_chain_failover_groq_429_to_nvidia(self) -> None:
         cleaner = TranscriptCleaner()
 
-        def fake_complete(provider, system, user, max_tokens):
+        def fake_complete(provider, system, user, max_tokens, timeout=None):
             if provider.name == "groq":
                 raise RuntimeError("429 rate limited")
             return '{"cleaned_text": "via nvidia", "new_terms": [], "uncertain_terms": []}'

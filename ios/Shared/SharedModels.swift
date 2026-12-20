@@ -25,6 +25,23 @@ enum LanguageMode: String, CaseIterable, Codable, Identifiable {
     }
 }
 
+/// Cleanup intensity: deterministic Light is the default; the LLM is opt-in.
+enum CleanupLevel: String, CaseIterable, Codable, Identifiable {
+    case none
+    case light
+    case medium
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .none: return "None (raw transcript)"
+        case .light: return "Light (instant, deterministic)"
+        case .medium: return "Medium (optional LLM)"
+        }
+    }
+}
+
 /// A saved dictation shown in History.
 struct TranscriptEntry: Codable, Identifiable, Equatable {
     var id: UUID = UUID()

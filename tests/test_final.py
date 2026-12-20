@@ -453,7 +453,8 @@ class TestSettingsNavigation(unittest.TestCase):
             dialog = SettingsDialog(window.db, window)
             labels = [b.text() for b in dialog.findChildren(QPushButton)]
             self.assertNotIn("Dictionary", labels)
-            self.assertIn("Shortcuts", labels)
+            # Shortcuts now live only on the main sidebar page, not inside Settings.
+            self.assertNotIn("Shortcuts", labels)
             self.assertIn("Sound Cues", labels)
             dialog.close()
             window.close()

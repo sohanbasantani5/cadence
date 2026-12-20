@@ -15,8 +15,11 @@ final class SettingsStore: ObservableObject {
     @Published var groqModel: String = "whisper-large-v3" {
         didSet { defaults.set(groqModel, forKey: Keys.groqModel) }
     }
-    @Published var cleanupEnabled: Bool = true {
-        didSet { defaults.set(cleanupEnabled, forKey: Keys.cleanupEnabled) }
+    @Published var cleanupLevel: CleanupLevel = .light {
+        didSet { defaults.set(cleanupLevel.rawValue, forKey: Keys.cleanupLevel) }
+    }
+    @Published var enableLLMCleanup: Bool = false {
+        didSet { defaults.set(enableLLMCleanup, forKey: Keys.enableLLMCleanup) }
     }
     @Published var copyToClipboard: Bool = true {
         didSet { defaults.set(copyToClipboard, forKey: Keys.copyToClipboard) }
@@ -45,7 +48,8 @@ final class SettingsStore: ObservableObject {
         static let theme = "theme"
         static let languageMode = "language_mode"
         static let groqModel = "groq_model"
-        static let cleanupEnabled = "cleanup_enabled"
+        static let cleanupLevel = "cleanup_level"
+        static let enableLLMCleanup = "enable_llm_cleanup"
         static let copyToClipboard = "copy_to_clipboard"
         static let nvidiaModel = "nvidia_model"
     }
@@ -54,7 +58,8 @@ final class SettingsStore: ObservableObject {
         theme = CadenceTheme(rawValue: defaults.string(forKey: Keys.theme) ?? "") ?? .warmCream
         languageMode = LanguageMode(rawValue: defaults.string(forKey: Keys.languageMode) ?? "") ?? .auto
         groqModel = defaults.string(forKey: Keys.groqModel) ?? "whisper-large-v3"
-        cleanupEnabled = defaults.object(forKey: Keys.cleanupEnabled) as? Bool ?? true
+        cleanupLevel = CleanupLevel(rawValue: defaults.string(forKey: Keys.cleanupLevel) ?? "") ?? .light
+        enableLLMCleanup = defaults.object(forKey: Keys.enableLLMCleanup) as? Bool ?? false
         copyToClipboard = defaults.object(forKey: Keys.copyToClipboard) as? Bool ?? true
         nvidiaModel = defaults.string(forKey: Keys.nvidiaModel) ?? "nvidia/nemotron-3.5-lightning-30b-a3b"
 

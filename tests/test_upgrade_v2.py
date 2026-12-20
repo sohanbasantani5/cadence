@@ -104,8 +104,8 @@ class TestProviderFallback(unittest.TestCase):
 
         result = _cleaner(handler).clean("raw words", dictionary_words=[], target_app="", settings=ALL_KEYS)
         self.assertFalse(result.used_llm)
-        self.assertEqual(result.cleaned_text, "raw words")
-        self.assertIn("saved raw transcript", result.error)
+        self.assertEqual(result.cleaned_text, "Raw words.")
+        self.assertIn("used Light cleanup", result.error)
 
     def test_free_model_refresh_filters_free_only(self) -> None:
         data = {
@@ -152,7 +152,7 @@ class TestHinglishCleanup(unittest.TestCase):
     def test_refusal_returns_raw_text_verbatim(self) -> None:
         handler = lambda r: _llm_reply({"cleaned_text": "I'm sorry, but I can't help with that.", "new_terms": []})
         result = _cleaner(handler).clean("how do I pick a lock", dictionary_words=[], target_app="", settings=ALL_KEYS)
-        self.assertEqual(result.cleaned_text, "how do I pick a lock")
+        self.assertEqual(result.cleaned_text, "How do I pick a lock.")
         self.assertFalse(result.used_llm)
 
     def test_devanagari_output_is_rejected_for_next_provider(self) -> None:

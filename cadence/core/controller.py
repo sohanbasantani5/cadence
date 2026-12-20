@@ -422,13 +422,14 @@ class CadenceController:
             self._on_toast("Recovery couldn't be completed. Please start a new transcription.")
 
     @staticmethod
-    def _log_timing(asr_ms: float, llm_ms: float, total_start: float) -> None:
+    def _log_timing(asr_ms: float, cleanup_ms: float, total_start: float, inject_ms: float = 0.0) -> None:
         """One canonical latency line per dictation for cadence.log analysis."""
         total_ms = (time.perf_counter() - total_start) * 1000
         _LOG.info(
-            "dictation timing: asr_ms=%.1f llm_ms=%.1f total_ms=%.1f",
+            "dictation timing: asr_ms=%.1f cleanup_ms=%.1f inject_ms=%.1f total_ms=%.1f",
             asr_ms,
-            llm_ms,
+            cleanup_ms,
+            inject_ms,
             total_ms,
         )
 
@@ -517,7 +518,6 @@ class CadenceController:
         )
         llm_ms = (time.perf_counter() - t_llm) * 1000
         _LOG.info("cleanup_ms=%.1f used_llm=%s provider=%s", llm_ms, clean_res.used_llm, clean_res.provider)
-
         # Learn new proper nouns / technical terms — ask first unless the user opted out.
         suggestions: list[dict[str, str]] = []
         if settings.get("auto_learn_dictionary", "true").lower() == "true":
@@ -528,7 +528,7 @@ class CadenceController:
             elif clean_res.new_terms and self.db.add_auto_learned_words(clean_res.new_terms):
                 self.on_dictionary_changed()
 
-        status = "completed" if (clean_res.used_llm or settings.get("llm_enabled", "true").lower() != "true") else "raw_only"
+        status = "completed" if (clean_res.used_llm or settings.get("cleanup_level", "light") != "none") else "raw_only"
         final_text = clean_res.cleaned_text or raw_text
         word_count = len(final_text.split()) if final_text else 0
 
@@ -555,6 +555,7 @@ class CadenceController:
         self.db.purge_expired()
         self.on_history_changed()
 
+        t_inject = time.perf_counter()
         if should_paste:
             restore_cb = settings.get("paste_restore_clipboard", "true").lower() == "true"
             self._focus_ready.wait(1.0)  # normally long done; only matters for very short taps
@@ -574,8 +575,9 @@ class CadenceController:
             self.on_pill_state("done", "Recovered & Copied", f"{word_count} words")
             if self._sound_cues_enabled:
                 play_done_pasted()
+        inject_ms = (time.perf_counter() - t_inject) * 1000
 
-        self._log_timing(asr_ms, llm_ms, t_total_start)
+        self._log_timing(asr_ms, llm_ms, t_total_start, inject_ms)
         if self._on_engine_changed and self.transcriber.last_engine:
             # The engine that really ran (e.g. "Local Parakeet (CPU) (fallback)" on a 429).
             self._on_engine_changed(self.transcriber.last_engine)

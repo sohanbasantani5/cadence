@@ -215,21 +215,20 @@ class TestLiveShortcuts(unittest.TestCase):
             fake = _FakeController()
             window._controller = fake
             window.show(); _pump()
-            dialog = SettingsDialog(window.db, window)
-            btn = dialog._shortcut_buttons["hotkey_open_app"][0]
+            # Shortcuts live on the main sidebar page (removed from Settings).
+            btn = window._shortcut_buttons["hotkey_open_app"][0]
             self.assertIsInstance(btn, ShortcutRecorderButton)
             btn.click()
             _press(btn, Qt.Key.Key_F10, Qt.KeyboardModifier.AltModifier)
             self.assertEqual(window.db.get_setting("hotkey_open_app"), "alt+f10")
             self.assertGreaterEqual(fake.reloads, 1)
-            # Main-page copy synced
-            self.assertEqual(window._shortcut_buttons["hotkey_open_app"][0].shortcut(), "alt+f10")
+            self.assertEqual(btn.shortcut(), "alt+f10")
             # Cancel action itself may bind Esc
-            cancel_btn = dialog._shortcut_buttons["hotkey_cancel"][0]
+            cancel_btn = window._shortcut_buttons["hotkey_cancel"][0]
             cancel_btn.click()
             _press(cancel_btn, Qt.Key.Key_Escape)
             self.assertEqual(window.db.get_setting("hotkey_cancel"), "esc")
-            dialog.close(); window.close()
+            window.close()
 
     def test_reset_to_defaults_button(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -237,9 +236,8 @@ class TestLiveShortcuts(unittest.TestCase):
             window.db.set_setting("hotkey_toggle", "alt+space")
             window.reset_shortcuts()
             self.assertEqual(window.db.get_setting("hotkey_toggle"), DEFAULT_SETTINGS["hotkey_toggle"])
-            dialog = SettingsDialog(window.db, window)
-            self.assertEqual(dialog._shortcut_buttons["hotkey_toggle"][0].shortcut(), "ctrl+2")
-            dialog.close(); window.close()
+            self.assertEqual(window._shortcut_buttons["hotkey_toggle"][0].shortcut(), "ctrl+2")
+            window.close()
 
     def test_live_hook_dispatches_with_new_binding(self) -> None:
         fired: list[str] = []
@@ -338,8 +336,8 @@ class TestAccountRemoved(unittest.TestCase):
             texts = [b.text() for b in dialog.findChildren(QPushButton)]
             self.assertNotIn("Account", texts)
             self.assertIn("Plans", texts)
-            self.assertEqual(len(dialog._pages), 6)
-            self.assertEqual([b.text() for b in dialog._tabs], ["Profile", "Engine && AI", "Microphone", "Shortcuts", "Sound Cues", "Plans"])
+            self.assertEqual(len(dialog._pages), 5)
+            self.assertEqual([b.text() for b in dialog._tabs], ["Profile", "Engine && AI", "Microphone", "Sound Cues", "Plans"])
             dialog.close(); window.close()
 
 

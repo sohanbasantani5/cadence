@@ -1497,9 +1497,13 @@ class ShortcutRecorderButton(QPushButton):
     def _modifier_parts(event: QKeyEvent) -> list[str]:
         mods = event.modifiers()
         parts: list[str] = []
-        if mods & Qt.KeyboardModifier.ControlModifier:
+        # Windows reports AltGr as GroupSwitchModifier (often instead of
+        # ControlModifier|AltModifier), which made Ctrl+Alt+<key> impossible to record.
+        # AltGr IS Ctrl+Alt on Windows, so fold it in explicitly.
+        group_switch = bool(mods & Qt.KeyboardModifier.GroupSwitchModifier)
+        if mods & Qt.KeyboardModifier.ControlModifier or group_switch:
             parts.append("ctrl")
-        if mods & Qt.KeyboardModifier.AltModifier:
+        if mods & Qt.KeyboardModifier.AltModifier or group_switch:
             parts.append("alt")
         if mods & Qt.KeyboardModifier.ShiftModifier:
             parts.append("shift")

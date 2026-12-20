@@ -1956,9 +1956,8 @@ class SettingsDialog(QDialog):
             ("Profile", 0),
             ("Engine && AI", 1),      # && renders a literal & in QPushButton text
             ("Microphone", 2),
-            ("Shortcuts", 3),
-            ("Sound Cues", 4),
-            ("Plans", 5),
+            ("Sound Cues", 3),
+            ("Plans", 4),
         ]
         for label, idx in tab_items:
             btn = QPushButton(label)
@@ -1981,7 +1980,6 @@ class SettingsDialog(QDialog):
             self._build_profile_page(),
             self._build_engine_page(),
             self._build_mic_page(),
-            self._build_shortcuts_page(),
             self._build_sound_page(),
             self._build_plans_page(),
         ]
@@ -2294,13 +2292,22 @@ class SettingsDialog(QDialog):
         ll.setContentsMargins(16, 16, 16, 16)
         ll.setSpacing(10)
 
-        ll.addWidget(QLabel("Enable LLM cleanup"))
-        self._llm_enabled = SmoothToggleSwitch(s.get("llm_enabled", "true").lower() == "true")
+        ll.addWidget(QLabel("Enable LLM cleanup (optional)"))
+        self._llm_enabled = SmoothToggleSwitch(s.get("enable_llm_cleanup", "false").lower() == "true")
         ll.addWidget(self._toggle_row(
-            "Clean up transcripts",
-            "Groq, then NVIDIA NIM, then OpenRouter, then Gemini if a provider is rate-limited or offline.",
+            "Clean up transcripts with an LLM",
+            "Opt-in. 4 s per provider, 6 s total across Groq, NVIDIA NIM, OpenRouter and Gemini; falls back instantly to Light.",
             self._llm_enabled,
         ))
+
+        ll.addWidget(QLabel("Cleanup level"))
+        self._cleanup_level = StyledComboBox()
+        self._cleanup_level.addItem("None — raw transcript", "none")
+        self._cleanup_level.addItem("Light — instant, deterministic (default)", "light")
+        self._cleanup_level.addItem("Medium — optional LLM may reword lightly", "medium")
+        _level = s.get("cleanup_level", "light") or "light"
+        self._cleanup_level.setCurrentIndex(max(self._cleanup_level.findData(_level), 0))
+        ll.addWidget(self._cleanup_level)
 
         ll.addWidget(QLabel("Base URL"))
         self._llm_base_url = QLineEdit(s.get("llm_base_url", "https://api.groq.com/openai/v1"))
@@ -2389,6 +2396,7 @@ class SettingsDialog(QDialog):
         self._asr_language.currentTextChanged.connect(self._on_engine_field_changed)
         self._openrouter_model.currentTextChanged.connect(self._on_engine_field_changed)
         self._llm_enabled.toggled.connect(self._on_engine_field_changed)
+        self._cleanup_level.currentTextChanged.connect(self._on_engine_field_changed)
         self._auto_dict.toggled.connect(self._on_engine_field_changed)
         self._retention_spin.valueChanged.connect(self._on_engine_field_changed)
         layout.addWidget(save_btn)
@@ -2473,7 +2481,9 @@ class SettingsDialog(QDialog):
         self.db.set_setting("asr_provider", self._asr_provider.currentData() or "auto")
         self.db.set_setting("parakeet_model_dir", self._parakeet_dir.text().strip())
         self.db.set_setting("parakeet_http_url", self._parakeet_http.text().strip())
-        self.db.set_setting("llm_enabled", "true" if self._llm_enabled.isChecked() else "false")
+        self.db.set_setting("cleanup_level", self._cleanup_level.currentData() or "light")
+        self.db.set_setting("enable_llm_cleanup", "true" if self._llm_enabled.isChecked() else "false")
+        self.db.set_setting("llm_enabled", "true" if self._llm_enabled.isChecked() else "false")  # legacy mirror
         self.db.set_setting("auto_learn_dictionary", "true" if self._auto_dict.isChecked() else "false")
         self.db.set_setting("llm_base_url", self._llm_base_url.text().strip())
         self.db.set_setting("llm_model", self._llm_model.text().strip())

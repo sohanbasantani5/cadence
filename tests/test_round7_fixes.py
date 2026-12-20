@@ -168,7 +168,7 @@ class TestHeardWriteAsRules(unittest.TestCase):
                 "open mouse bot", dictionary_words=db.get_dictionary_words_list(), target_app="",
                 settings={"llm_enabled": "false"},
             )
-            self.assertEqual(result.cleaned_text, "OpenMausBot")
+            self.assertEqual(result.cleaned_text, "OpenMausBot.")
             cleaner.close()
 
     def test_ui_spelling_mode_adds_rule(self) -> None:

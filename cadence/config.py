@@ -81,8 +81,12 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "asr_cloud_api_key": "",
     # Which of the 3 local English models is active
     "asr_model_id": "parakeet_v3",
+    # Cleanup: instant deterministic Light by default; the LLM is strictly opt-in.
+    # "none" = raw transcript, "light" = <5 ms local rules, "medium" = opt-in LLM reword.
+    "cleanup_level": "light",
+    "enable_llm_cleanup": "false",
     # Fast LLM Cleanup + Auto-Dictionary (OpenAI-compatible endpoint)
-    "llm_enabled": "true",
+    "llm_enabled": "false",
     "llm_base_url": "https://api.groq.com/openai/v1",
     "llm_model": "openai/gpt-oss-20b",
     "llm_api_key": "",

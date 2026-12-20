@@ -36,14 +36,19 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Toggle("LLM cleanup", isOn: $settings.cleanupEnabled)
+                    Picker("Cleanup level", selection: $settings.cleanupLevel) {
+                        ForEach(CleanupLevel.allCases) { level in
+                            Text(level.title).tag(level)
+                        }
+                    }
+                    Toggle("Optional LLM cleanup", isOn: $settings.enableLLMCleanup)
                     TextField("NVIDIA NIM model", text: $settings.nvidiaModel)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 } header: {
                     Text("Cleanup")
                 } footer: {
-                    Text("Fallback chain: Groq → NVIDIA NIM → OpenRouter → Gemini. Each call times out after 10 s.")
+                    Text("Fallback chain: Groq → NVIDIA NIM → OpenRouter → Gemini. 4 s per provider, 6 s total; failures fall back instantly to Light.")
                         .font(.system(size: 11))
                 }
 
