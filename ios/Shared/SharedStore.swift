@@ -73,7 +73,7 @@ final class SharedStore {
     static func postDarwin(_ name: String) {
         CFNotificationCenterPostNotification(
             CFNotificationCenterGetDarwinNotifyCenter(),
-            name as CFString,
+            CFNotificationName(name as CFString),
             nil,
             nil,
             true
@@ -290,7 +290,7 @@ final class DarwinObserver {
                     .takeUnretainedValue()
                 DispatchQueue.main.async { observed.handlerBox.handler() }
             },
-            name as CFString,
+            CFNotificationName(name as CFString),
             nil,
             .deliverImmediately
         )

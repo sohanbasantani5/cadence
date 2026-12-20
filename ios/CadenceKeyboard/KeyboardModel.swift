@@ -179,6 +179,11 @@ final class KeyboardModel: ObservableObject {
         }
     }
 
+    /// Open Cadence's Settings tab from the keyboard toolbar.
+    func openSettings() {
+        open(URL(string: "cadence://settings")!)
+    }
+
     /// Open a deep link through the keyboard controller's modern responder-chain call.
     private func open(_ url: URL) {
         (controller as? KeyboardViewController)?.openCadenceURL(url)
