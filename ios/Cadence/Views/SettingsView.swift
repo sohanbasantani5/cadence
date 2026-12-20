@@ -3,6 +3,7 @@ import UIKit
 
 struct SettingsView: View {
     @EnvironmentObject private var settings: SettingsStore
+    @EnvironmentObject private var model: AppModel
 
     var body: some View {
         let palette = ThemePalette.palette(for: settings.theme)
@@ -58,6 +59,18 @@ struct SettingsView: View {
                             Text(theme.title).tag(theme)
                         }
                     }
+                }
+
+                Section {
+                    Toggle("Background listening", isOn: Binding(
+                        get: { model.backgroundModeActive },
+                        set: { model.setBackgroundMode($0) }
+                    ))
+                    Text("Keeps an idle audio session alive so the keyboard can dictate without leaving the app you're typing in. Stops automatically after 30 minutes idle.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                } header: {
+                    Text("Background")
                 }
 
                 Section {

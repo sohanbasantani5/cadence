@@ -6,6 +6,8 @@ import UIKit
 final class KeyboardViewController: UIInputViewController {
     private var model: KeyboardModel!
     private var hosting: UIHostingController<KeyboardView>!
+    private var pendingTimer: Timer?
+    private var stateObserver: DarwinObserver?
 
     private typealias OpenURLOptionsFunction =
         @convention(c) (NSObject, Selector, NSURL, NSDictionary, UnsafeMutableRawPointer?) -> Void
@@ -47,6 +49,23 @@ final class KeyboardViewController: UIInputViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         model.checkPending()
+
+        // Lightweight pending-transcript poll while the keyboard is visible.
+        let timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.model.checkPending() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        pendingTimer = timer
+
+        stateObserver = DarwinObserver.observe(DarwinNotification.stateChanged) { [weak self] in
+            Task { @MainActor in self?.model.handleStateChanged() }
+        }
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        pendingTimer?.invalidate()
+        pendingTimer = nil
+        super.viewWillDisappear(animated)
     }
 
     override func textDidChange(_ textInput: UITextInput?) {

@@ -275,10 +275,8 @@ final class CleanupService {
         dictionary: DictionaryStore,
         starter: StarterDictionary
     ) -> CleanupResult {
-        var text = output
-        if settings.languageMode == .hinglish {
-            text = Devanagari.romanize(text)
-        }
+        // Never let Devanagari (or any other script) leak into History or the paste.
+        let text = Devanagari.romanize(output)
         return CleanupResult(
             text: Self.postProcess(text, dictionary: dictionary, starter: starter),
             provider: provider,
@@ -473,6 +471,7 @@ final class CleanupService {
         out = fixSpacing(out)
         out = capitalize(out)
         out = ensureFinalPeriod(out)
+        out = Devanagari.romanize(out)
         return out.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
     }
 
@@ -498,7 +497,7 @@ enum PromptBuilder {
         var parts: [String] = []
         switch languageMode {
         case .auto:
-            parts.append("The speaker may mix English with Hindi (Hinglish) written in Roman letters.")
+            parts.append("Hello, I am dictating in English and Roman Hinglish. Aaj main kaam karne wala hoon.")
         case .english:
             parts.append("English speech.")
         case .hinglish:

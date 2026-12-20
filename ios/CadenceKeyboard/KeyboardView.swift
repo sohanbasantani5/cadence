@@ -32,6 +32,21 @@ struct KeyboardView: View {
     ]
 
     var body: some View {
+        Group {
+            switch model.panel {
+            case .normal:
+                keyboardContent
+            case .listening:
+                listeningPanel
+            case .processing:
+                processingPanel
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(keyboardBackground)
+    }
+
+    private var keyboardContent: some View {
         VStack(spacing: rowSpacing) {
             toolbar
             if model.isNumberPad {
@@ -43,7 +58,82 @@ struct KeyboardView: View {
         .padding(.horizontal, 6)
         .padding(.top, 4)
         .padding(.bottom, 8)
-        .background(keyboardBackground)
+    }
+
+    // MARK: - In-keyboard dictation panels
+
+    private var listeningPanel: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button {
+                    model.cancelCadence()
+                } label: {
+                    ZStack {
+                        Circle().fill(Color(hex: 0x4A4642))
+                        Image(systemName: "xmark")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(warmWhite)
+                    }
+                    .frame(width: 34, height: 34)
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Button {
+                    model.finishCadence()
+                } label: {
+                    ZStack {
+                        Circle().fill(warmWhite)
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(espresso)
+                    }
+                    .frame(width: 34, height: 34)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 12)
+
+            Spacer()
+
+            VStack(spacing: 16) {
+                KeyboardWaveform(levels: model.levels)
+                    .frame(width: 220, height: 44)
+                VStack(spacing: 4) {
+                    Text("Listening")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(warmWhite)
+                    Text("iPhone Microphone")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Color(hex: 0x9C968C))
+                    Text(elapsedText)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Color(hex: 0x6E6A63))
+                        .padding(.top, 2)
+                }
+            }
+
+            Spacer()
+        }
+        .background(Color(hex: 0x141210))
+    }
+
+    private var processingPanel: some View {
+        ZStack {
+            Color(hex: 0x141210)
+            HStack(spacing: 14) {
+                KeyboardWaveform(levels: model.levels, muted: true)
+                    .frame(width: 110, height: 24)
+                KeyboardSpinner()
+            }
+        }
+    }
+
+    private var elapsedText: String {
+        let total = max(0, Int(model.elapsed))
+        return String(format: "%02d:%02d", total / 60, total % 60)
     }
 
     // MARK: - Single top toolbar (48pt)
@@ -227,5 +317,64 @@ struct KeyboardView: View {
                 RoundedRectangle(cornerRadius: keyRadius, style: .continuous)
                     .stroke(Color.white.opacity(0.06), lineWidth: 0.5)
             )
+    }
+}
+
+// MARK: - Shared-style mini waveform + spinner for the in-keyboard panels
+
+private struct KeyboardWaveform: View {
+    let levels: [Float]
+    var muted: Bool = false
+
+    private let barCount = 11
+
+    var body: some View {
+        GeometryReader { geometry in
+            HStack(alignment: .center, spacing: 3) {
+                ForEach(0..<barCount, id: \.self) { index in
+                    Capsule()
+                        .fill(color(for: index))
+                        .frame(width: 2, height: max(3, level(for: index) * geometry.size.height))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func level(for index: Int) -> CGFloat {
+        guard !levels.isEmpty else { return 0.08 }
+        let low = Int(CGFloat(index) * CGFloat(levels.count) / CGFloat(barCount))
+        let high = max(low + 1, Int(CGFloat(index + 1) * CGFloat(levels.count) / CGFloat(barCount)))
+        let slice = levels[low..<min(high, levels.count)]
+        let average = slice.reduce(0, +) / Float(max(1, slice.count))
+        let envelope = 0.55 + 0.45 * sin(Double.pi * (Double(index) + 0.5) / Double(barCount))
+        return CGFloat(min(1, max(0.08, Double(average) * envelope)))
+    }
+
+    private func color(for index: Int) -> Color {
+        if muted { return Color(hex: 0x8C857D) }
+        let center = CGFloat(barCount - 1) / 2
+        let distance = abs(CGFloat(index) - center) / max(1, center)
+        return Color.cadenceIndigo.mixed(with: Color.cadenceWarmWhite, amount: Double(distance))
+    }
+}
+
+private struct KeyboardSpinner: View {
+    @State private var spinning = false
+
+    var body: some View {
+        ZStack {
+            ForEach(0..<8, id: \.self) { index in
+                Capsule()
+                    .fill(Color.cadenceWarmWhite.opacity(0.3 + 0.7 * Double(index) / 7))
+                    .frame(width: 2, height: 6)
+                    .offset(y: -7)
+                    .rotationEffect(.degrees(Double(index) * 45))
+            }
+        }
+        .frame(width: 22, height: 22)
+        .rotationEffect(.degrees(spinning ? 360 : 0))
+        .animation(.linear(duration: 0.8).repeatForever(autoreverses: false), value: spinning)
+        .onAppear { spinning = true }
     }
 }

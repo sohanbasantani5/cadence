@@ -27,6 +27,9 @@ final class SettingsStore: ObservableObject {
     @Published var nvidiaModel: String = "nvidia/nemotron-3.5-lightning-30b-a3b" {
         didSet { defaults.set(nvidiaModel, forKey: Keys.nvidiaModel) }
     }
+    @Published var backgroundListening: Bool = true {
+        didSet { defaults.set(backgroundListening, forKey: Keys.backgroundListening) }
+    }
 
     // API keys: the published copies exist for the UI only; disk is always Keychain.
     @Published var groqKey: String = "" {
@@ -52,6 +55,7 @@ final class SettingsStore: ObservableObject {
         static let enableLLMCleanup = "enable_llm_cleanup"
         static let copyToClipboard = "copy_to_clipboard"
         static let nvidiaModel = "nvidia_model"
+        static let backgroundListening = "background_listening"
     }
 
     init() {
@@ -62,6 +66,7 @@ final class SettingsStore: ObservableObject {
         enableLLMCleanup = defaults.object(forKey: Keys.enableLLMCleanup) as? Bool ?? false
         copyToClipboard = defaults.object(forKey: Keys.copyToClipboard) as? Bool ?? true
         nvidiaModel = defaults.string(forKey: Keys.nvidiaModel) ?? "nvidia/nemotron-3.5-lightning-30b-a3b"
+        backgroundListening = defaults.object(forKey: Keys.backgroundListening) as? Bool ?? true
 
         groqKey = KeychainStore.load(.groq)
         nvidiaKey = KeychainStore.load(.nvidia)

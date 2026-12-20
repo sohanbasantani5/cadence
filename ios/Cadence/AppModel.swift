@@ -26,6 +26,7 @@ final class AppModel: ObservableObject {
     @Published var showOverlay: Bool = false
     @Published var selectedTab: AppTab = .home
     @Published var toast: String?
+    @Published var backgroundModeActive: Bool = false
 
     let settings: SettingsStore
     let dictionary: DictionaryStore
@@ -38,6 +39,19 @@ final class AppModel: ObservableObject {
     private var lastAudioURL: URL?
     private var busy = false
 
+    /// Idle-armed audio session + Darwin command dispatch for in-keyboard dictation.
+    lazy var backgroundBridge: BackgroundSessionBridge = {
+        let bridge = BackgroundSessionBridge(
+            onStart: { [weak self] in self?.startDictation() },
+            onStop: { [weak self] in self?.finishDictation() },
+            onCancel: { [weak self] in self?.cancelDictation() },
+            onActiveChanged: { [weak self] active in self?.backgroundModeActive = active },
+            levelsProvider: { [weak self] in self?.recorder.levels ?? [] }
+        )
+        bridge.observeCommands()
+        return bridge
+    }()
+
     init(
         settings: SettingsStore,
         dictionary: DictionaryStore,
@@ -48,6 +62,16 @@ final class AppModel: ObservableObject {
         self.dictionary = dictionary
         self.history = history
         self.starter = starter
+        if settings.backgroundListening {
+            setBackgroundMode(true)
+        }
+    }
+
+    /// Arm or stop the background listening session (also persisted).
+    func setBackgroundMode(_ enabled: Bool) {
+        settings.backgroundListening = enabled
+        backgroundBridge.setActive(enabled)
+        backgroundModeActive = enabled
     }
 
     // MARK: - Deep links
@@ -57,6 +81,8 @@ final class AppModel: ObservableObject {
         switch url.host?.lowercased() {
         case "record":
             startDictation()
+        case "activate":
+            setBackgroundMode(true)
         case "settings":
             selectedTab = .settings
         default:
@@ -71,9 +97,11 @@ final class AppModel: ObservableObject {
         Task {
             do {
                 try await recorder.start()
+                backgroundBridge.mark(.listening, startedAt: Date())
                 phase = .listening
                 showOverlay = true
             } catch {
+                backgroundBridge.mark(.error)
                 phase = .error(error.localizedDescription)
                 showOverlay = true
             }
@@ -83,12 +111,14 @@ final class AppModel: ObservableObject {
     func finishDictation() {
         guard recorder.isRecording, let url = recorder.stop() else { return }
         lastAudioURL = url
+        backgroundBridge.mark(.processing)
         phase = .processing
         Task { await process(audioURL: url) }
     }
 
     func cancelDictation() {
         recorder.cancel()
+        backgroundBridge.mark(.idle)
         phase = .idle
         showOverlay = false
     }
@@ -132,21 +162,27 @@ final class AppModel: ObservableObject {
                 userTerms: dictionary.promptTerms,
                 languageMode: settings.languageMode
             )
-            let raw = try await transcriber.transcribe(
+            let raw = Devanagari.romanize(try await transcriber.transcribe(
                 audioURL: audioURL,
                 apiKey: settings.groqKey,
                 model: settings.groqModel,
                 languageMode: settings.languageMode,
                 prompt: prompt
-            )
+            ))
+            if raw == TranscriptionService.noSpeechDetected {
+                throw TranscriptionError.noSpeech
+            }
             let cleaned = await cleaner.clean(
                 rawText: raw,
                 settings: settings,
                 dictionary: dictionary,
                 starter: starter
             )
-            let finalText = cleaned.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalText = Devanagari.romanize(cleaned.text.trimmingCharacters(in: .whitespacesAndNewlines))
             guard !finalText.isEmpty else { throw TranscriptionError.empty }
+            if finalText == TranscriptionService.noSpeechDetected {
+                throw TranscriptionError.noSpeech
+            }
 
             let entry = TranscriptEntry(
                 text: finalText,
@@ -163,8 +199,10 @@ final class AppModel: ObservableObject {
 
             resultText = finalText
             resultProvider = cleaned.provider
+            backgroundBridge.mark(.ready)
             phase = .result
         } catch {
+            backgroundBridge.mark(.error)
             phase = .error(error.localizedDescription)
         }
     }

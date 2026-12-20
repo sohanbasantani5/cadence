@@ -4,18 +4,25 @@ enum TranscriptionError: LocalizedError {
     case missingKey
     case server(String)
     case empty
+    case noSpeech
 
     var errorDescription: String? {
         switch self {
         case .missingKey: return "Add your Groq API key in Settings first."
         case .server(let message): return "Transcription failed: \(message)"
         case .empty: return "No speech detected."
+        case .noSpeech: return TranscriptionService.noSpeechDetected
         }
     }
 }
 
-/// Groq Whisper transcription with verbose_json segment filtering.
+/// Groq Whisper transcription with verbose_json segment filtering, script
+/// sanitizing (Korean/Chinese/Cyrillic/... hallucinations) and a 429 retry on
+/// the faster turbo model.
 struct TranscriptionService {
+    static let noSpeechDetected = "Didn't catch that — try speaking closer to the mic"
+    static let turboModel = "whisper-large-v3-turbo"
+
     private let endpoint = URL(string: "https://api.groq.com/openai/v1/audio/transcriptions")!
     private let session: URLSession
 
@@ -38,6 +45,41 @@ struct TranscriptionService {
             throw TranscriptionError.empty
         }
 
+        var (data, status) = try await perform(
+            audio: audio, apiKey: apiKey, model: model,
+            languageMode: languageMode, prompt: prompt
+        )
+        // 429 rate limit: retry once with the faster turbo model before erroring.
+        if status == 429 && model != Self.turboModel {
+            (data, status) = try await perform(
+                audio: audio, apiKey: apiKey, model: Self.turboModel,
+                languageMode: languageMode, prompt: prompt
+            )
+        }
+        guard (200..<300).contains(status) else {
+            let message = String(data: data, encoding: .utf8) ?? "HTTP error"
+            throw TranscriptionError.server(Self.shortMessage(message))
+        }
+
+        let decoded = try JSONDecoder().decode(VerboseResponse.self, from: data)
+        let filtered = SilenceHallucinations.strip(Self.filterSegments(decoded))
+        // Zero Devanagari ever leaves this service.
+        let romanized = Devanagari.romanize(filtered)
+        if romanized.isEmpty || ScriptSanitizer.isDominatedByUnexpectedScript(romanized) {
+            return Self.noSpeechDetected
+        }
+        return romanized
+    }
+
+    // MARK: - Request
+
+    private func perform(
+        audio: Data,
+        apiKey: String,
+        model: String,
+        languageMode: LanguageMode,
+        prompt: String
+    ) async throws -> (Data, Int) {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -71,16 +113,7 @@ struct TranscriptionService {
         request.httpBody = body
 
         let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let message = String(data: data, encoding: .utf8) ?? "HTTP error"
-            throw TranscriptionError.server(Self.shortMessage(message))
-        }
-
-        let decoded = try JSONDecoder().decode(VerboseResponse.self, from: data)
-        let text = Self.filterSegments(decoded)
-        let cleaned = SilenceHallucinations.strip(text)
-        guard !cleaned.isEmpty else { throw TranscriptionError.empty }
-        return cleaned
+        return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
     }
 
     // MARK: - Segment filtering
@@ -88,12 +121,11 @@ struct TranscriptionService {
     private static func filterSegments(_ response: VerboseResponse) -> String {
         guard let segments = response.segments else { return response.text }
         let kept = segments.compactMap { segment -> String? in
-            if let noSpeech = segment.no_speech_prob, noSpeech > 0.65 { return nil }
-            if let logProb = segment.avg_logprob, logProb < -1.0 { return nil }
+            if let noSpeech = segment.no_speech_prob, noSpeech > 0.50 { return nil }
+            if let logProb = segment.avg_logprob, logProb < -0.90 { return nil }
             return segment.text
         }
-        let joined = kept.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-        return joined.isEmpty ? "" : joined
+        return kept.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func shortMessage(_ raw: String) -> String {
@@ -115,6 +147,33 @@ private struct VerboseResponse: Decodable {
         let text: String
         let no_speech_prob: Double?
         let avg_logprob: Double?
+    }
+}
+
+/// Rejects outputs dominated by scripts Cadence never asks for (Whisper
+/// hallucinations on silence). Devanagari is handled by romanization instead.
+enum ScriptSanitizer {
+    private static let unexpectedRanges: [ClosedRange<UInt32>] = [
+        0x1100...0x11FF, 0x3130...0x318F, 0xAC00...0xD7A3, // Hangul
+        0x3400...0x4DBF, 0x4E00...0x9FFF,                  // Han
+        0x3040...0x309F,                                  // Hiragana
+        0x30A0...0x30FF,                                  // Katakana
+        0x0400...0x04FF,                                  // Cyrillic
+        0x0590...0x05FF,                                  // Hebrew
+        0x0600...0x06FF, 0x0750...0x077F,                  // Arabic
+        0x0E00...0x0E7F                                   // Thai
+    ]
+
+    static func isUnexpected(_ scalar: Unicode.Scalar) -> Bool {
+        unexpectedRanges.contains { $0.contains(scalar.value) }
+    }
+
+    /// True when more than 15 % of the letters are from an unexpected script.
+    static func isDominatedByUnexpectedScript(_ text: String) -> Bool {
+        let letters = text.unicodeScalars.filter { CharacterSet.letters.contains($0) }
+        guard !letters.isEmpty else { return false }
+        let unexpected = letters.filter(isUnexpected).count
+        return Double(unexpected) / Double(letters.count) > 0.15
     }
 }
 
