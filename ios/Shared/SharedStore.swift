@@ -290,7 +290,7 @@ final class DarwinObserver {
                     .takeUnretainedValue()
                 DispatchQueue.main.async { observed.handlerBox.handler() }
             },
-            CFNotificationName(name as CFString),
+            name as CFString,
             nil,
             .deliverImmediately
         )
