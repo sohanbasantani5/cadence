@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import Qt, QThread, QObject, QTimer, Signal, QSize
+from PySide6.QtCore import Qt, QThread, QObject, QTimer, Signal, Slot, QSize
 from PySide6.QtGui import QColor, QFont, QCursor, QIcon
 from PySide6.QtWidgets import (
     QApplication,
@@ -37,7 +37,7 @@ from cadence.config import DEFAULT_SETTINGS, THEME, ThemeMode, get_meetings_dir,
 from cadence.core.audio import AudioRecorder
 from cadence.core.database import Database
 from cadence.core.hardware import gpu_ready, readiness_label
-from cadence.core.transcriber import active_engine_label, effective_asr_provider
+from cadence.core.transcriber import active_engine_label, effective_asr_provider, local_engine_label
 from cadence.core.injector import copy_to_clipboard
 from cadence.core.models import (
     MODEL_REGISTRY,
@@ -148,6 +148,56 @@ def _divider() -> QFrame:
 # ----------------------------------------------------------------------
 # Main Window
 # ----------------------------------------------------------------------
+
+
+class _UiRelay(QObject):
+    """Delivers worker signals on the UI thread.
+
+    PySide6 runs a plain closure connected with QueuedConnection on the *emitting* thread, so
+    download callbacks touched widgets from background threads: progress never painted and Qt
+    crashed (Qt6Gui.dll access violation) when the finished callback rebuilt the page. Slots that
+    are bound methods of this UI-thread QObject are queued to the UI thread correctly.
+    """
+
+    def __init__(self, on_progress, on_finished, parent: QObject) -> None:
+        super().__init__(parent)
+        self._on_progress = on_progress
+        self._on_finished = on_finished
+
+    @Slot(int, int, float)
+    def relay_progress(self, downloaded: int, total: int, eta: float) -> None:
+        self._on_progress(downloaded, total, eta)
+
+    @Slot(bool, str)
+    def relay_finished(self, ok: bool, msg: str) -> None:
+        self._on_finished(ok, msg)
+        self.deleteLater()
+
+
+class GpuDownloadWorker(QObject):
+    """Runs the GPU pack download off the UI thread (same pattern as ModelDownloadWorker)."""
+
+    progress = Signal(int, int, float)  # bytes, total, eta
+    finished = Signal(bool, str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        from cadence.core import gpu
+
+        try:
+            ok, msg = gpu.download_gpu_pack(
+                lambda d, t, eta: self.progress.emit(d, t, eta),
+                lambda: self._cancelled,
+            )
+        except Exception as exc:  # pragma: no cover - network edge cases
+            ok, msg = False, f"GPU pack download failed: {exc}"
+        self.finished.emit(ok, msg)
 
 
 class MainWindow(QMainWindow):
@@ -1654,6 +1704,97 @@ class MainWindow(QMainWindow):
         il.addStretch()
         scroll.setWidget(inner)
         layout.addWidget(scroll, 1)
+        self._build_gpu_card(layout)
+
+    def _build_gpu_card(self, layout) -> None:
+        """Optional NVIDIA CUDA pack, shown under the model list in the same Models page."""
+        from cadence.core import gpu
+
+        card = QFrame()
+        card.setObjectName("GpuCard")  # styled with ModelCard, but not counted as a model
+        cl = QHBoxLayout(card)
+        cl.setContentsMargins(18, 14, 18, 14)
+        cl.setSpacing(14)
+
+        info = QVBoxLayout()
+        info.setSpacing(2)
+        title = QLabel("GPU acceleration (NVIDIA CUDA)")
+        title.setObjectName("ModelName")
+        if gpu.ACTIVE:
+            text = "Active. Local models run on your NVIDIA GPU."
+        elif gpu.is_installed():
+            text = "Installed. Restart Cadence to run local models on your NVIDIA GPU."
+        elif not gpu.has_nvidia_gpu():
+            text = "No NVIDIA GPU driver found on this PC, so this does not apply."
+        else:
+            text = (
+                f"Runs local models on your RTX GPU, much faster than CPU. "
+                f"About {gpu.DOWNLOAD_MB:,} MB download, about 1.9 GB on disk."
+            )
+        meta = QLabel(text)
+        meta.setObjectName("ModelMeta")
+        meta.setWordWrap(True)
+        info.addWidget(title)
+        info.addWidget(meta)
+        cl.addLayout(info, 1)
+
+        job = getattr(self, "_gpu_job", None)
+        if job is not None:
+            bar = QProgressBar()
+            bar.setObjectName("ModelProgress")
+            bar.setRange(0, 100)
+            bar.setValue(job.get("pct", 0))
+            bar.setTextVisible(False)
+            bar.setFixedHeight(8)
+            bar.setFixedWidth(180)
+            job["bar"] = bar
+            status = QLabel(job.get("text", "Starting…"))
+            status.setObjectName("ModelStatus")
+            job["status"] = status
+            cl.addWidget(bar)
+            cl.addWidget(status)
+        elif not gpu.is_installed() and gpu.has_nvidia_gpu():
+            btn = QPushButton("Download GPU pack")
+            btn.setObjectName("ModelDownloadBtn")
+            btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            btn.clicked.connect(self._download_gpu_pack)
+            cl.addWidget(btn)
+        layout.addWidget(card)
+
+    def _download_gpu_pack(self) -> None:
+        if getattr(self, "_gpu_job", None) is not None:
+            return
+        thread = QThread(self)
+        worker = GpuDownloadWorker()
+        worker.moveToThread(thread)
+        job: dict = {"thread": thread, "worker": worker, "pct": 0, "text": "Starting…"}
+        self._gpu_job = job
+
+        def on_progress(downloaded: int, total: int, eta: float) -> None:
+            pct = int(downloaded / total * 100) if total else 0
+            text = f"{downloaded / 1e6:,.0f} / {total / 1e6:,.0f} MB"
+            job["pct"], job["text"] = pct, text
+            try:
+                if job.get("bar") is not None:
+                    job["bar"].setValue(pct)
+                if job.get("status") is not None:
+                    job["status"].setText(text)
+            except RuntimeError:
+                pass  # the card was rebuilt mid-download
+
+        def on_finished(ok: bool, msg: str) -> None:
+            self._gpu_job = None
+            thread.quit()
+            thread.wait(3000)
+            self._models_message = msg
+            self._refresh_models()
+
+        relay = _UiRelay(on_progress, on_finished, self)
+        worker.progress.connect(relay.relay_progress, Qt.ConnectionType.QueuedConnection)
+        worker.finished.connect(relay.relay_finished, Qt.ConnectionType.QueuedConnection)
+        thread.started.connect(worker.run)
+        thread.start()
+        self._refresh_models()
 
     # Backwards-compatible name (theme refresh calls this)
     def _rebuild_models_page(self) -> None:
@@ -1877,8 +2018,9 @@ class MainWindow(QMainWindow):
             self.update_engine_status()
             self._refresh_models()
 
-        worker.progress.connect(on_progress, Qt.ConnectionType.QueuedConnection)
-        worker.finished.connect(on_finished, Qt.ConnectionType.QueuedConnection)
+        relay = _UiRelay(on_progress, on_finished, self)
+        worker.progress.connect(relay.relay_progress, Qt.ConnectionType.QueuedConnection)
+        worker.finished.connect(relay.relay_finished, Qt.ConnectionType.QueuedConnection)
         thread.started.connect(worker.run)
         thread.start()
         self._refresh_models()
@@ -2247,7 +2389,7 @@ class SettingsDialog(QDialog):
         self._asr_provider = StyledComboBox()
         for text, value in (
             ("Auto — Groq Whisper first, local Parakeet fallback", "auto"),
-            ("Local Parakeet only (offline, CPU)", "parakeet_onnx"),
+            ("Local model only (offline)", "parakeet_onnx"),
             ("Parakeet HTTP server", "parakeet_http"),
         ):
             self._asr_provider.addItem(text, value)
@@ -2271,12 +2413,12 @@ class SettingsDialog(QDialog):
         lang = s.get("asr_language", "auto") or "auto"
         self._asr_language.setCurrentIndex(max(self._asr_language.findData(lang), 0))
         al.addWidget(self._asr_language)
-        hint = QLabel("Auto uses Groq Whisper (Hinglish + English) whenever a Groq key is saved. Local Parakeet is English-only and fully offline.")
+        hint = QLabel("Auto uses Groq Whisper (Hinglish + English) whenever a Groq key is saved. Local models run fully offline (Parakeet is English-only; Whisper handles Hinglish).")
         hint.setObjectName("DialogSubtitle")
         hint.setWordWrap(True)
         al.addWidget(hint)
 
-        al.addWidget(QLabel("Local Parakeet v3 ONNX Folder"))
+        al.addWidget(QLabel("Local model folder"))
         self._parakeet_dir = QLineEdit(s.get("parakeet_model_dir", ""))
         self._parakeet_dir.setPlaceholderText("Path to your Parakeet v3 ONNX folder")
         al.addWidget(self._parakeet_dir)
@@ -2467,7 +2609,7 @@ class SettingsDialog(QDialog):
             preview["llm_api_key"] = "set"  # presence only
         label = active_engine_label(preview)
         if effective_asr_provider(preview) == "cloud":
-            label += "  ·  fallback: Local Parakeet (CPU)"
+            label += "  ·  fallback: " + local_engine_label(preview)
         elif (self._asr_provider.currentData() or "auto") == "auto":
             label += "  ·  add a Groq key below to use Groq Whisper"
         self._active_engine_lbl.setText(f"Active Transcription: {label}")

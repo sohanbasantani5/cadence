@@ -79,7 +79,7 @@ class TestDynamicLayoutWidths(unittest.TestCase):
             window = _window(tmp)
             window._refresh_models()
             cards = [w for w in window.findChildren(type(window._page_models)) if w.objectName() == "ModelCard"]
-            self.assertEqual(len(cards), 3)
+            self.assertEqual(len(cards), 4)
             active_cards = []
             for card in cards:
                 labels = [lbl.text() for lbl in card.findChildren(QLabel)]

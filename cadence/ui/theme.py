@@ -684,13 +684,13 @@ def build_stylesheet(theme_mode: ThemeMode = ThemeMode.WARM_CREAM) -> str:
     }}
 
     /* Model Card specific */
-    QFrame#ModelCard {{
+    QFrame#ModelCard, QFrame#GpuCard {{
         background-color: {t.surface};
         border: 1px solid {t.border};
         border-radius: 16px;
     }}
 
-    QFrame#ModelCard:hover {{
+    QFrame#ModelCard:hover, QFrame#GpuCard:hover {{
         border: 1px solid {t.accent};
     }}
 

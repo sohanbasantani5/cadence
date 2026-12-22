@@ -106,11 +106,13 @@ _DEFAULT_FILES_WHISPER = (
     ModelFile("config.json", "config.json"),
     ModelFile("vocab.json", "vocab.json"),
     ModelFile("added_tokens.json", "added_tokens.json"),
-    # Whisper small.en int8 quantized graphs, stored under the standard onnx-asr names
-    # so ``onnx_asr.load_model("whisper", path=dir)`` finds them with quantization=None.
-    ModelFile("onnx/encoder_model_int8.onnx", "encoder-model.onnx"),
-    ModelFile("onnx/decoder_model_merged_int8.onnx", "decoder-model-merged.onnx"),
+    # Whisper int8 graphs stored under the exact names onnx-asr globs for (``**/encoder_model.onnx``,
+    # underscore). A hyphen here makes ``load_model("whisper")`` raise ModelFileNotFoundError.
+    ModelFile("onnx/encoder_model_int8.onnx", "encoder_model.onnx"),
+    ModelFile("onnx/decoder_model_merged_int8.onnx", "decoder_model_merged.onnx"),
 )
+
+_DEFAULT_FILES_WHISPER_TURBO = _DEFAULT_FILES_WHISPER  # same layout, larger int8 graphs
 
 
 def _register(spec: ModelSpec) -> None:
@@ -167,6 +169,24 @@ _register(
         ),
         asr_model_name="whisper",
         files=_DEFAULT_FILES_WHISPER,
+        quantization=None,
+    )
+)
+
+_register(
+    ModelSpec(
+        id="whisper_large_v3_turbo",
+        name="Whisper Large V3 Turbo (INT8)",
+        repo_id="onnx-community/whisper-large-v3-turbo",
+        size_mb=1085,
+        grade="A-",
+        speed_bars=5,
+        description=(
+            "Most accurate local option for Indian English and Hinglish. Works on CPU, "
+            "and much faster with the GPU pack."
+        ),
+        asr_model_name="whisper",
+        files=_DEFAULT_FILES_WHISPER_TURBO,
         quantization=None,
     )
 )

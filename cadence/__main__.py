@@ -228,6 +228,9 @@ def _active_model_ready(db: Database) -> bool:
 def main() -> int:
     from cadence.config import get_cadence_logger
     get_cadence_logger("cadence")
+    # Must run before anything imports onnxruntime: routes it to the optional GPU pack if installed.
+    from cadence.core import gpu
+    gpu.enable()
 
     app = QApplication(sys.argv)
     app.setApplicationName("Cadence")

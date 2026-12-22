@@ -175,6 +175,17 @@ def effective_asr_provider(settings: dict[str, str]) -> str:
     return "cloud" if groq_asr_key(settings) else "local"
 
 
+def local_engine_label(settings: dict[str, str]) -> str:
+    """Name of the local model that will run, plus GPU/CPU (falls back to the Parakeet default)."""
+    from cadence.core import gpu
+    from cadence.core.models import MODEL_REGISTRY
+
+    spec = MODEL_REGISTRY.get((settings.get("asr_model_id") or "").strip())
+    if spec is None:
+        return ENGINE_LOCAL
+    return f"Local {spec.name} · {'GPU' if gpu.ACTIVE else 'CPU'}"
+
+
 def active_engine_label(settings: dict[str, str]) -> str:
     """User-facing name of the engine that will transcribe the next dictation."""
     kind = effective_asr_provider(settings)
@@ -183,14 +194,16 @@ def active_engine_label(settings: dict[str, str]) -> str:
         return f"{ENGINE_GROQ} · {model}"
     if kind == "http":
         return ENGINE_HTTP
-    return ENGINE_LOCAL
+    return local_engine_label(settings)
 
 
 def _load_onnx_model(model_name: str, model_dir: str, quantization: str | None):
     """Load Parakeet with onnxruntime's CPU provider (slim build, no CUDA)."""
     import onnx_asr
 
-    kwargs: dict[str, object] = {"path": model_dir, "providers": ["CPUExecutionProvider"]}
+    from cadence.core.gpu import providers as _gpu_providers  # CUDA when the GPU pack is active
+
+    kwargs: dict[str, object] = {"path": model_dir, "providers": _gpu_providers()}
     if quantization:
         kwargs["quantization"] = quantization
     model = onnx_asr.load_model(model_name, **kwargs)
@@ -307,7 +320,7 @@ class Transcriber:
                 path.unlink(missing_ok=True)
 
         model = self._ensure_model(settings)
-        self.last_engine = ENGINE_LOCAL
+        self.last_engine = local_engine_label(settings)
         normalized = pad_for_local(cleaned, sample_rate)
         try:
             try:
@@ -379,7 +392,7 @@ class Transcriber:
             # Lazy: the local model is only loaded now, on the first fallback.
             _LOG.warning("cloud ASR failed (%s) — falling back to local Parakeet", exc)
             text = self._transcribe_parakeet_onnx(audio_path, settings)
-            self.last_engine = f"{ENGINE_LOCAL} (fallback)"
+            self.last_engine = f"{local_engine_label(settings)} (fallback)"
             return text
         finally:
             if cleaned_path is not None and cleaned_path != audio_path:
@@ -394,7 +407,7 @@ class Transcriber:
         if not Path(model_dir).is_dir():
             raise TranscriberError(f"Local Parakeet model folder not found: {model_dir}")
         model = self._ensure_model(settings)
-        self.last_engine = ENGINE_LOCAL
+        self.last_engine = local_engine_label(settings)
 
         # High-pass + noise gate + trim + soft-voice gain (resampled to 16 kHz if needed)
         normalized_path = _normalize_and_trim(audio_path)

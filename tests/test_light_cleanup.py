@@ -85,9 +85,9 @@ class TestLightCleanupAcceptance(unittest.TestCase):
 
 
 class TestLightEngineSettings(unittest.TestCase):
-    def test_new_defaults_are_light_and_llm_off(self) -> None:
+    def test_new_defaults_are_light_with_llm_on(self) -> None:
         self.assertEqual(DEFAULT_SETTINGS["cleanup_level"], "light")
-        self.assertEqual(DEFAULT_SETTINGS["enable_llm_cleanup"], "false")
+        self.assertEqual(DEFAULT_SETTINGS["enable_llm_cleanup"], "true")
 
     def test_light_never_calls_a_provider(self) -> None:
         cleaner = TranscriptCleaner()
@@ -128,6 +128,19 @@ class TestLightEngineSettings(unittest.TestCase):
             dictionary_words=["get hub -> GitHub"],
         )
         self.assertEqual(result, "Send it to GitHub now.")
+
+
+class TestLocalEngineLabel(unittest.TestCase):
+    def test_label_names_active_model_and_device(self) -> None:
+        from cadence.core import gpu
+        from cadence.core.transcriber import ENGINE_LOCAL, local_engine_label
+
+        self.assertEqual(local_engine_label({}), ENGINE_LOCAL)  # nothing chosen: old default text
+        turbo = {"asr_model_id": "whisper_large_v3_turbo"}
+        with mock.patch.object(gpu, "ACTIVE", False):
+            self.assertEqual(local_engine_label(turbo), "Local Whisper Large V3 Turbo (INT8) · CPU")
+        with mock.patch.object(gpu, "ACTIVE", True):
+            self.assertTrue(local_engine_label(turbo).endswith("· GPU"))
 
 
 class TestLightGuard(unittest.TestCase):

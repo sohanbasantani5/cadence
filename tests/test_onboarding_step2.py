@@ -69,11 +69,11 @@ class TestStep2Wizard(unittest.TestCase):
         self.addCleanup(wizard.close)
         return wizard
 
-    def test_all_three_cards_render_with_names_and_full_height(self) -> None:
+    def test_all_four_cards_render_with_names_and_full_height(self) -> None:
         wizard = self._wizard()
         wizard.show()
         _APP.processEvents()
-        self.assertEqual(len(wizard._model_cards), 3)
+        self.assertEqual(len(wizard._model_cards), 4)
         for card in wizard._model_cards:
             self.assertTrue(card._name.text())
             self.assertGreaterEqual(card.height(), OnboardingModelCard.MIN_HEIGHT)

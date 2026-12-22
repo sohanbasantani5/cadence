@@ -84,9 +84,9 @@ DEFAULT_SETTINGS: dict[str, str] = {
     # Cleanup: instant deterministic Light by default; the LLM is strictly opt-in.
     # "none" = raw transcript, "light" = <5 ms local rules, "medium" = opt-in LLM reword.
     "cleanup_level": "light",
-    "enable_llm_cleanup": "false",
+    "enable_llm_cleanup": "true",
     # Fast LLM Cleanup + Auto-Dictionary (OpenAI-compatible endpoint)
-    "llm_enabled": "false",
+    "llm_enabled": "true",
     "llm_base_url": "https://api.groq.com/openai/v1",
     "llm_model": "llama-3.3-70b-versatile",
     "llm_api_key": "",

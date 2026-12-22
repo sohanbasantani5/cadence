@@ -38,8 +38,51 @@ def _make_window(tmp: str) -> MainWindow:
     )
 
 
+class TestGpuDownloadUiThread(unittest.TestCase):
+    """The GPU download crashed Qt (Qt6Gui.dll) because progress/finished ran on the worker thread."""
+
+    def test_gpu_download_updates_ui_on_ui_thread(self) -> None:
+        import threading
+        import time
+
+        from cadence.core import gpu
+
+        ui_thread = threading.get_ident()
+        seen: dict[str, object] = {}
+
+        def fake_download(progress, cancel):
+            progress(50, 100, 0.0)
+            time.sleep(0.2)
+            progress(100, 100, 0.0)
+            return True, "ok"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            window = _make_window(tmp)
+            window.show()
+            QApplication.processEvents()
+            original_refresh = window._refresh_models
+
+            def recording_refresh() -> None:
+                seen["refresh_on_ui_thread"] = threading.get_ident() == ui_thread
+                original_refresh()
+
+            with patch.object(gpu, "has_nvidia_gpu", return_value=True), \
+                    patch.object(gpu, "is_installed", return_value=False), \
+                    patch.object(gpu, "download_gpu_pack", side_effect=fake_download), \
+                    patch.object(window, "_refresh_models", side_effect=recording_refresh):
+                window._download_gpu_pack()
+                deadline = time.monotonic() + 5
+                while getattr(window, "_gpu_job", None) is not None and time.monotonic() < deadline:
+                    QApplication.processEvents()
+                    time.sleep(0.01)
+            self.assertIsNone(window._gpu_job)
+            self.assertEqual(window._models_message, "ok")
+            self.assertTrue(seen.get("refresh_on_ui_thread"))
+            window.close()
+
+
 class TestModelCardsNoDuplicates(unittest.TestCase):
-    def test_refresh_models_twice_renders_exactly_three_cards(self) -> None:
+    def test_refresh_models_twice_renders_exactly_four_cards(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             window = _make_window(tmp)
             window.show()
@@ -49,12 +92,12 @@ class TestModelCardsNoDuplicates(unittest.TestCase):
             QApplication.processEvents()
             first = window.findChildren(QFrame)
             cards_first = [c for c in first if c.objectName() == "ModelCard"]
-            self.assertEqual(len(cards_first), 3, "first refresh must render exactly 3 cards")
+            self.assertEqual(len(cards_first), 4, "first refresh must render exactly 3 cards")
 
             window._refresh_models()
             QApplication.processEvents()
             cards_second = [c for c in window.findChildren(QFrame) if c.objectName() == "ModelCard"]
-            self.assertEqual(len(cards_second), 3, "second refresh must not duplicate cards")
+            self.assertEqual(len(cards_second), 4, "second refresh must not duplicate cards")
             window.close()
 
 
