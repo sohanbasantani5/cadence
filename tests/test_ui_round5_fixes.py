@@ -20,6 +20,7 @@ _app = QApplication.instance() or QApplication([])
 
 from cadence.config import ThemeMode, set_theme_mode
 from cadence.core.database import Database
+from cadence.core.models import MODEL_REGISTRY
 from cadence.ui.main_window import MainWindow, _dynamic_side_margin
 from cadence.ui.pill import FloatingPill
 from cadence.ui.widgets import DictionaryRow, HomeFeedCard, highlight_matches
@@ -79,7 +80,7 @@ class TestDynamicLayoutWidths(unittest.TestCase):
             window = _window(tmp)
             window._refresh_models()
             cards = [w for w in window.findChildren(type(window._page_models)) if w.objectName() == "ModelCard"]
-            self.assertEqual(len(cards), 4)
+            self.assertEqual(len(cards), len(MODEL_REGISTRY))
             active_cards = []
             for card in cards:
                 labels = [lbl.text() for lbl in card.findChildren(QLabel)]

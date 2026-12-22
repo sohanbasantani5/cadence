@@ -429,8 +429,8 @@ class TestMeetingNotes(unittest.TestCase):
 
         data = load_starter_dictionary()
         terms = [t for group in data["terms"].values() for t in group]
-        self.assertEqual(len(terms), 2069)
-        self.assertEqual(len(data["phonetic_corrections"]), 158)
+        self.assertEqual(len(terms), 2322)  # 2069 original + filming_and_editing + indian_names_and_places + ai_models_and_news
+        self.assertEqual(len(data["phonetic_corrections"]), 170)
         with tempfile.TemporaryDirectory() as tmp:
             window = _window(tmp)
             try:

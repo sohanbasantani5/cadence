@@ -284,9 +284,11 @@ class TestDictionaryEditing(unittest.TestCase):
             self.assertEqual(row._edit_btn.toolTip(), "Edit word")
             row._edit_btn.click()
             self.assertTrue(row.is_editing())
-            self.assertEqual(row._editor.text(), "Nuvama")
-            row._editor.setText("Nuama Wealth")
-            row._commit_edit()
+            dialog = row._dialog
+            self.assertEqual(dialog.windowTitle(), "Edit word")  # a single word: one box
+            self.assertEqual(dialog.word_input.text(), "Nuvama")
+            dialog.word_input.setText("Nuama Wealth")
+            self.assertIsNone(dialog.accept_edit())
             words = window.db.get_dictionary_words_list()
             self.assertIn("Nuama Wealth", words)
             self.assertNotIn("Nuvama", words)
@@ -307,13 +309,43 @@ class TestDictionaryEditing(unittest.TestCase):
             window.refresh_dictionary(); _pump()
             row = [r for r in window.findChildren(DictionaryRow) if r.word.word == "Alpha"][0]
             row.begin_edit()
-            row._editor.setText("Beta")
-            row._commit_edit()
+            row._dialog.word_input.setText("Beta")
+            self.assertIn("already", row._dialog.accept_edit())
             self.assertTrue(row.is_editing())  # stays open with the error
-            self.assertIn("already", row._error_lbl.text())
+            self.assertIn("already", row._dialog.error_label.text())
             row.cancel_edit()
+            _pump()
             self.assertFalse(row.is_editing())
             self.assertIn("Alpha", window.db.get_dictionary_words_list())
+            window.close()
+
+    def test_rule_edit_shows_two_boxes_and_saves_both(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            window = _window(tmp)
+            window.db.add_dictionary_word("grok api -> groq api")
+            window.refresh_dictionary(); _pump()
+            row = [r for r in window.findChildren(DictionaryRow) if "grok" in r.word.word][0]
+            self.assertIn("\u2192", row._word_lbl.text())  # shown as "heard \u2192 written"
+            row.begin_edit()
+            dialog = row._dialog
+            self.assertEqual(dialog.windowTitle(), "Edit replacement")
+            self.assertEqual((dialog.heard_input.text(), dialog.write_input.text()), ("grok api", "groq api"))
+            dialog.write_input.setText("")
+            self.assertEqual(dialog.accept_edit(), "Fill in both boxes.")
+            dialog.write_input.setText("Groq API")
+            self.assertIsNone(dialog.accept_edit())
+            self.assertIn("grok api -> Groq API", window.db.get_dictionary_words_list())
+            window.close()
+
+    def test_correct_a_spelling_mode_shows_two_boxes_on_the_add_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            window = _window(tmp)
+            window._set_dict_add_mode("spelling")
+            self.assertFalse(window._dict_rule_row.isHidden())
+            self.assertTrue(window._dict_input.isHidden())  # no extra shortcut line
+            window._set_dict_add_mode("single")
+            self.assertTrue(window._dict_rule_row.isHidden())
+            self.assertFalse(window._dict_input.isHidden())
             window.close()
 
     def test_double_click_starts_edit(self) -> None:

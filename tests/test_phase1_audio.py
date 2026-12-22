@@ -331,7 +331,7 @@ class TestEngineSelection(unittest.TestCase):
             return "theek hai"
 
         t = Transcriber()
-        x = (np.sin(2 * np.pi * 300 * np.arange(16000) / 16000) * 0.002).astype(np.float32)
+        x = (np.sin(2 * np.pi * 300 * np.arange(16000) / 16000) * 0.02).astype(np.float32)  # a soft voice, not silence
         with patch.object(Transcriber, "_transcribe_http", side_effect=fake_http):
             self.assertEqual(t.transcribe_samples(x, 16000, settings), "theek hai")
         self.assertEqual(sent["rate"], 16000)

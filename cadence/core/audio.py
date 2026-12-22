@@ -78,10 +78,24 @@ class RecordingResult:
     chunk_cutoff_samples: int = 0
 
 
-# Long dictations are transcribed in ~20s slices once past 15s, while the user
-# is still speaking. Only the final tail remains when they stop.
+# Long dictations are transcribed in ~20s slices once past 15s, while the user is still
+# speaking. A slice is cut once CHUNK_QUIET_BLOCKS consecutive 20ms blocks are silent (a real
+# pause, not a micro-gap between words or a stop-consonant closure like the one inside "API" —
+# one quiet block alone is common even mid-word, so a single block was never a safe signal). If
+# speech runs on with no pause, it is force-cut at CHUNK_MAX_SECONDS so one run-on sentence can't
+# grow forever. Only the final tail remains when they stop.
 CHUNK_SECONDS = 20.0
 CHUNK_AFTER_SECONDS = 15.0
+CHUNK_MAX_SECONDS = 26.0
+CHUNK_QUIET_BLOCKS = 11  # ~220ms: longer than a phoneme closure, shorter than a sentence pause
+_QUIET_DBFS = -42.0  # matches transcriber.waveform_is_quiet's noise floor
+
+
+def _block_is_quiet(block: np.ndarray) -> bool:
+    """True when a short raw-audio block has no speech energy (a safe place to cut)."""
+    x = block.astype(np.float32).reshape(-1) / 32768.0
+    rms = float(np.sqrt(np.mean(x * x) + 1e-12))
+    return 20.0 * np.log10(rms) < _QUIET_DBFS
 
 
 SYSTEM_DEFAULT_MIC_LABEL = "System Default (Auto-Follow)"
@@ -185,6 +199,7 @@ class AudioRecorder:
         self._pending_samples = 0
         self._chunk_index = 0
         self._chunk_cutoff = 0
+        self._consecutive_quiet = 0
         # What actually opened (shown in the UI / logs)
         self.capture_rate = 0
         self.active_device_name = ""
@@ -496,6 +511,7 @@ class AudioRecorder:
                 self._pending_samples = 0
                 self._chunk_index = 0
                 self._chunk_cutoff = 0
+                self._consecutive_quiet = 0
                 self._bar_history = [0.05] * 16
                 self._started_at = time.monotonic()
                 self._recording = True
@@ -532,6 +548,7 @@ class AudioRecorder:
         self._chunk_cutoff += int(samples.size)
         self._pending_chunk = []
         self._pending_samples = 0
+        self._consecutive_quiet = 0
         # The callback runs on the audio thread — never do model work here.
         self.on_chunk(samples, index)
 
@@ -546,10 +563,15 @@ class AudioRecorder:
             self._chunks.append(chunk)
             self._pending_chunk.append(chunk)
             self._pending_samples += int(chunk.size)
+            self._consecutive_quiet = self._consecutive_quiet + 1 if _block_is_quiet(chunk) else 0
             elapsed = time.monotonic() - self._started_at
             if (
                 elapsed >= CHUNK_AFTER_SECONDS
                 and self._pending_samples >= int(self.sample_rate * CHUNK_SECONDS)
+                and (
+                    self._consecutive_quiet >= CHUNK_QUIET_BLOCKS
+                    or self._pending_samples >= int(self.sample_rate * CHUNK_MAX_SECONDS)
+                )
             ):
                 self._dispatch_chunk()
 

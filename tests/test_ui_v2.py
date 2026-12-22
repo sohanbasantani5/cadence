@@ -64,8 +64,8 @@ class TestIconDPIScaling(unittest.TestCase):
 class TestThreeModelRegistry(unittest.TestCase):
     """3-model registry: Parakeet v3 (default A), Canary 180M (B+), Whisper Small (B)."""
 
-    def test_registry_has_four_models(self) -> None:
-        self.assertEqual(len(MODEL_REGISTRY), 4)
+    def test_registry_has_five_models(self) -> None:
+        self.assertEqual(len(MODEL_REGISTRY), 5)
         self.assertIn("parakeet_v3", MODEL_REGISTRY)
         self.assertIn("canary_180m", MODEL_REGISTRY)
         self.assertIn("whisper_small_en", MODEL_REGISTRY)
@@ -78,7 +78,7 @@ class TestThreeModelRegistry(unittest.TestCase):
 
     def test_list_models_returns_all_four(self) -> None:
         models = list_models()
-        self.assertEqual(len(models), 4)
+        self.assertEqual(len(models), len(MODEL_REGISTRY))
         self.assertEqual(models[0].id, "parakeet_v3")
 
     def test_model_sizes(self) -> None:

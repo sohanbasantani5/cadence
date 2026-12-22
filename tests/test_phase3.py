@@ -92,12 +92,12 @@ class TestModelCardsNoDuplicates(unittest.TestCase):
             QApplication.processEvents()
             first = window.findChildren(QFrame)
             cards_first = [c for c in first if c.objectName() == "ModelCard"]
-            self.assertEqual(len(cards_first), 4, "first refresh must render exactly 3 cards")
+            self.assertEqual(len(cards_first), len(MODEL_REGISTRY), "first refresh renders one card per model")
 
             window._refresh_models()
             QApplication.processEvents()
             cards_second = [c for c in window.findChildren(QFrame) if c.objectName() == "ModelCard"]
-            self.assertEqual(len(cards_second), 4, "second refresh must not duplicate cards")
+            self.assertEqual(len(cards_second), len(MODEL_REGISTRY), "second refresh must not duplicate cards")
             window.close()
 
 

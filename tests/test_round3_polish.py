@@ -82,7 +82,7 @@ class TestWhisperGuard(unittest.TestCase):
             audio.save_pcm16_wav(wav, (np.sin(np.arange(16000) * 0.1) * 9000).astype(np.int16))
             resp = MagicMock()
             resp.json.return_value = {"segments": [{"text": "ok", "no_speech_prob": 0, "avg_logprob": -0.1}]}
-            with patch("cadence.core.transcriber.httpx.post", return_value=resp) as post:
+            with patch("cadence.core.transcriber.httpx.Client.post", return_value=resp) as post:
                 Transcriber()._transcribe_http(wav, url="https://x", model="whisper-large-v3", api_key="k")
             data = post.call_args.kwargs["data"]
             self.assertEqual(data["response_format"], "verbose_json")

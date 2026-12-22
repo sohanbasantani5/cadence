@@ -520,6 +520,8 @@ class MainWindow(QMainWindow):
         "parakeet_v3": "Parakeet v3",
         "canary_180m": "Canary 180M Flash",
         "whisper_small_en": "Whisper Small",
+        "whisper_large_v3_turbo": "Whisper Large V3 Turbo",
+        "whisper_large_v3_turbo_gpu": "Whisper Large V3 Turbo · GPU",
     }
 
     def _active_model_name(self) -> str:
@@ -545,7 +547,7 @@ class MainWindow(QMainWindow):
         engine = active_engine_label(settings)
         if cloud:
             self._gpu_label.setText("Cloud · Groq Whisper")
-            self._gpu_label.setToolTip(f"Active Transcription: {engine}\nLocal Parakeet is used only if Groq is offline or rate-limited.")
+            self._gpu_label.setToolTip(f"Active Transcription: {engine}\nThe local model ({self._active_model_name()}) is used only if Groq is offline or rate-limited.")
         else:
             self._gpu_label.setText(f"Local · {label}")
             self._gpu_label.setToolTip(
@@ -565,7 +567,7 @@ class MainWindow(QMainWindow):
             text = f"Active Transcription: {engine} · {name} · {label}"
         last = getattr(self, "_last_engine", "")
         if last and "fallback" in last.lower():
-            text += "\nLast dictation fell back to local Parakeet (Groq offline or rate-limited)"
+            text += f"\nLast dictation fell back to {name} (Groq offline or rate-limited)"
         self._engine_status.setText(text)
 
     def _create_nav_button(self, icon_name: IconName, label: str, index: int) -> QPushButton:
@@ -1314,8 +1316,8 @@ class MainWindow(QMainWindow):
         self._dict_write_input.returnPressed.connect(self._add_dictionary_word)
         rule_l.addWidget(self._dict_write_input, 1)
         self._dict_rule_row.setVisible(False)
-        layout.addWidget(self._dict_rule_row)
 
+        # One line: [one box] or [heard -> write as boxes], then Add and Import (like Wispr).
         add_row = QHBoxLayout()
         add_row.setSpacing(8)
         self._dict_input = QLineEdit()
@@ -1323,6 +1325,7 @@ class MainWindow(QMainWindow):
         self._dict_input.setPlaceholderText("Add a word or term…")
         self._dict_input.returnPressed.connect(self._add_dictionary_word)
         add_row.addWidget(self._dict_input, 1)
+        add_row.addWidget(self._dict_rule_row, 1)
         add_btn = QPushButton("Add")
         add_btn.setObjectName("PrimaryButton")
         add_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
@@ -1378,11 +1381,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_dict_rule_row"):
             self._dict_rule_row.setVisible(self._dict_add_mode == "spelling")
         if hasattr(self, "_dict_input"):
-            self._dict_input.setPlaceholderText(
-                "Add a word or term… (or type heard -> write as)"
-                if self._dict_add_mode == "single"
-                else "Shortcut: type heard -> write as, then Add"
-            )
+            self._dict_input.setVisible(self._dict_add_mode == "single")
+            self._dict_input.setPlaceholderText("Add a word or term… (or type heard -> write as)")
 
     def _add_dictionary_word(self) -> None:
         """Insert the typed term or heard -> write-as rule, clear, refresh, mirror notes."""
@@ -1721,7 +1721,7 @@ class MainWindow(QMainWindow):
         title = QLabel("GPU acceleration (NVIDIA CUDA)")
         title.setObjectName("ModelName")
         if gpu.ACTIVE:
-            text = "Active. Local models run on your NVIDIA GPU."
+            text = "Active. Local models run on your NVIDIA GPU. Pick Whisper Large V3 Turbo · GPU for the fastest local transcription."
         elif gpu.is_installed():
             text = "Installed. Restart Cadence to run local models on your NVIDIA GPU."
         elif not gpu.has_nvidia_gpu():
@@ -2388,9 +2388,9 @@ class SettingsDialog(QDialog):
         al.addWidget(QLabel("Transcription engine"))
         self._asr_provider = StyledComboBox()
         for text, value in (
-            ("Auto — Groq Whisper first, local Parakeet fallback", "auto"),
+            ("Auto — Groq Whisper first, your local model as fallback", "auto"),
             ("Local model only (offline)", "parakeet_onnx"),
-            ("Parakeet HTTP server", "parakeet_http"),
+            ("Self-hosted HTTP server (advanced)", "parakeet_http"),
         ):
             self._asr_provider.addItem(text, value)
         current = s.get("asr_provider", "auto")
@@ -2398,7 +2398,7 @@ class SettingsDialog(QDialog):
         self._asr_provider.setCurrentIndex(max(self._asr_provider.findData(current), 0))
         al.addWidget(self._asr_provider)
 
-        al.addWidget(QLabel("Cloud Whisper model (Groq, uses your Groq key; falls back to local Parakeet)"))
+        al.addWidget(QLabel("Cloud Whisper model (Groq, uses your Groq key; falls back to your local model)"))
         self._asr_cloud_model = StyledComboBox()
         self._asr_cloud_model.addItem("whisper-large-v3  (recommended: slow speech, Hinglish)", "whisper-large-v3")
         self._asr_cloud_model.addItem("whisper-large-v3-turbo  (lowest latency)", "whisper-large-v3-turbo")
@@ -2420,10 +2420,10 @@ class SettingsDialog(QDialog):
 
         al.addWidget(QLabel("Local model folder"))
         self._parakeet_dir = QLineEdit(s.get("parakeet_model_dir", ""))
-        self._parakeet_dir.setPlaceholderText("Path to your Parakeet v3 ONNX folder")
+        self._parakeet_dir.setPlaceholderText("Set automatically when you pick a model in Models")
         al.addWidget(self._parakeet_dir)
 
-        al.addWidget(QLabel("Parakeet HTTP URL"))
+        al.addWidget(QLabel("HTTP server URL (advanced)"))
         self._parakeet_http = QLineEdit(s.get("parakeet_http_url", "http://127.0.0.1:8000/v1/audio/transcriptions"))
         al.addWidget(self._parakeet_http)
 
@@ -2456,7 +2456,7 @@ class SettingsDialog(QDialog):
         ll.addWidget(self._llm_base_url)
 
         ll.addWidget(QLabel("Model"))
-        self._llm_model = QLineEdit(s.get("llm_model", "llama-3.3-70b-versatile"))
+        self._llm_model = QLineEdit(s.get("llm_model", "openai/gpt-oss-120b"))
         ll.addWidget(self._llm_model)
 
         ll.addWidget(QLabel("1. Groq API key (primary, fastest)"))

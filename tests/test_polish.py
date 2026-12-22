@@ -133,6 +133,82 @@ class TestLatencyHelpers(unittest.TestCase):
         self.assertEqual(join_chunk_transcripts({}, ""), "")
         self.assertEqual(CHUNK_SECONDS, 20.0)
 
+    def test_chunk_cuts_at_a_pause_not_mid_word(self) -> None:
+        """A chunk must not be dispatched while the mic is mid-speech at exactly 20s."""
+        from cadence.core.audio import AudioRecorder, TARGET_RATE
+        from cadence.core.dsp import StreamResampler
+
+        chunks: list[tuple[int, int]] = []  # (sample count, index)
+        recorder = AudioRecorder(on_chunk=lambda samples, index: chunks.append((samples.size, index)))
+        recorder._recording = True
+        recorder._resampler = StreamResampler(TARGET_RATE, TARGET_RATE)
+        recorder._started_at = time.monotonic() - 15.1  # already past CHUNK_AFTER_SECONDS
+
+        block = int(TARGET_RATE * 0.02)  # 20 ms, matching the real callback's block size
+        loud = (np.ones((block, 1), dtype=np.int16) * 5000)
+        quiet = np.zeros((block, 1), dtype=np.int16)
+
+        # Reach past the old fixed 20s cut point while still talking: must not cut mid-word.
+        for _ in range(int(TARGET_RATE * 20.5 / block)):
+            recorder._audio_callback(loud, block, None, None)
+        self.assertEqual(chunks, [])
+
+        # A single quiet block (e.g. a stop-consonant closure, like the "p" inside "API") is
+        # NOT a real pause — must not cut on it alone.
+        recorder._audio_callback(quiet, block, None, None)
+        self.assertEqual(chunks, [])
+
+        # CHUNK_QUIET_BLOCKS consecutive quiet blocks IS a real pause: now it is safe to cut.
+        from cadence.core.audio import CHUNK_QUIET_BLOCKS
+
+        for _ in range(CHUNK_QUIET_BLOCKS - 1):
+            recorder._audio_callback(quiet, block, None, None)
+        self.assertEqual(len(chunks), 1)
+        self.assertGreater(chunks[0][0], int(TARGET_RATE * CHUNK_SECONDS))  # cut later than the old fixed point
+
+    def test_chunk_does_not_cut_on_a_short_quiet_run_mid_speech(self) -> None:
+        """A brief gap (well under CHUNK_QUIET_BLOCKS) surrounded by continued speech must not
+        be mistaken for a real pause — this is the exact bug behind the "API. API" duplication:
+        a short gap inside a word (e.g. around its stop-consonant) is not a sentence pause."""
+        from cadence.core.audio import CHUNK_QUIET_BLOCKS, AudioRecorder, TARGET_RATE
+        from cadence.core.dsp import StreamResampler
+
+        chunks: list[int] = []
+        recorder = AudioRecorder(on_chunk=lambda samples, index: chunks.append(samples.size))
+        recorder._recording = True
+        recorder._resampler = StreamResampler(TARGET_RATE, TARGET_RATE)
+        recorder._started_at = time.monotonic() - 15.1
+
+        block = int(TARGET_RATE * 0.02)
+        loud = (np.ones((block, 1), dtype=np.int16) * 5000)
+        quiet = np.zeros((block, 1), dtype=np.int16)
+        short_gap = max(1, CHUNK_QUIET_BLOCKS - 3)  # well short of a real pause
+
+        for _ in range(int(TARGET_RATE * 20.5 / block)):
+            recorder._audio_callback(loud, block, None, None)
+        for _ in range(short_gap):
+            recorder._audio_callback(quiet, block, None, None)
+        recorder._audio_callback(loud, block, None, None)  # speech resumes: the gap was not a pause
+        self.assertEqual(chunks, [])
+
+    def test_chunk_force_cuts_a_long_run_with_no_pause(self) -> None:
+        """Continuous speech with zero pauses must still be cut, so one sentence can't grow forever."""
+        from cadence.core.audio import CHUNK_MAX_SECONDS, AudioRecorder, TARGET_RATE
+        from cadence.core.dsp import StreamResampler
+
+        chunks: list[int] = []
+        recorder = AudioRecorder(on_chunk=lambda samples, index: chunks.append(samples.size))
+        recorder._recording = True
+        recorder._resampler = StreamResampler(TARGET_RATE, TARGET_RATE)
+        recorder._started_at = time.monotonic() - 15.1
+
+        block = int(TARGET_RATE * 0.02)
+        loud = (np.ones((block, 1), dtype=np.int16) * 5000)
+        for _ in range(int(TARGET_RATE * (CHUNK_MAX_SECONDS + 2) / block)):
+            recorder._audio_callback(loud, block, None, None)
+        self.assertEqual(len(chunks), 1)
+        self.assertLessEqual(chunks[0], int(TARGET_RATE * CHUNK_MAX_SECONDS) + block)
+
     def test_in_memory_waveform_normalization(self) -> None:
         wave = np.array([0.1, -0.2, 0.3], dtype=np.float32)
         normalized = normalize_waveform(wave)

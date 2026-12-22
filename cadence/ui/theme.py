@@ -332,8 +332,8 @@ def build_stylesheet(theme_mode: ThemeMode = ThemeMode.WARM_CREAM) -> str:
         padding: 10px 14px;
         font-size: 13px;
         color: {t.text_primary};
-        selection-background-color: {t.accent};
-        selection-color: {t.accent_text};
+        selection-background-color: {t.accent_subtle};
+        selection-color: {t.text_primary};
     }}
 
     QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{
@@ -848,6 +848,30 @@ def build_stylesheet(theme_mode: ThemeMode = ThemeMode.WARM_CREAM) -> str:
         font-size: 13.5px;
         font-weight: 500;
         color: {t.text_primary};
+    }}
+
+    QDialog#DictEditDialog {{
+        background-color: {t.sheet};
+        border: 1px solid {t.border};
+        border-radius: 14px;
+    }}
+
+    QLineEdit#DictEditInput {{
+        background-color: {t.surface};
+        border: 1px solid {t.border};
+        border-radius: 10px;
+        padding: 6px 12px;
+        font-size: 13.5px;
+        color: {t.text_primary};
+    }}
+
+    QLineEdit#DictEditInput:focus {{
+        border: 1px solid {t.accent};
+    }}
+
+    QLabel#DictEditError {{
+        font-size: 12px;
+        color: {t.recording};
     }}
 
     QLabel#DictTag[category="auto"] {{

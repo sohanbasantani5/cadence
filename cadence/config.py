@@ -88,7 +88,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     # Fast LLM Cleanup + Auto-Dictionary (OpenAI-compatible endpoint)
     "llm_enabled": "true",
     "llm_base_url": "https://api.groq.com/openai/v1",
-    "llm_model": "llama-3.3-70b-versatile",
+    "llm_model": "openai/gpt-oss-120b",
     "llm_api_key": "",
     "auto_learn_dictionary": "true",
     "ask_before_saving_words": "true",  # confirm each new word before it enters the dictionary

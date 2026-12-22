@@ -1013,12 +1013,112 @@ class _DictIconButton(QPushButton):
         p.end()
 
 
+class DictionaryEditDialog(QDialog):
+    """Wispr-style edit popup: one box for a word, two boxes with an arrow for a "heard -> write as" rule."""
+
+    def __init__(self, word: str, on_save: Callable[[str], str | None], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("DictEditDialog")
+        self._on_save = on_save
+        self.is_rule = "->" in word
+        self.setWindowTitle("Edit replacement" if self.is_rule else "Edit word")
+        self.setModal(True)
+        self.setMinimumWidth(460)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(26, 22, 26, 22)
+        layout.setSpacing(16)
+
+        head = QHBoxLayout()
+        title = QLabel("Edit replacement" if self.is_rule else "Edit word")
+        title.setObjectName("DialogTitle")
+        head.addWidget(title)
+        head.addStretch()
+        close = QPushButton("\u2715")
+        close.setObjectName("DictActionBtn")
+        close.setFixedSize(28, 28)
+        close.setCursor(Qt.CursorShape.PointingHandCursor)
+        close.setToolTip("Close")
+        close.clicked.connect(self.reject)
+        head.addWidget(close)
+        layout.addLayout(head)
+
+        fields = QHBoxLayout()
+        fields.setSpacing(12)
+        if self.is_rule:
+            heard, _, written = word.partition("->")
+            self.heard_input = QLineEdit(heard.strip())
+            self.heard_input.setPlaceholderText("When heard")
+            self.write_input = QLineEdit(written.strip())
+            self.write_input.setPlaceholderText("Write as")
+            arrow = QLabel("\u2192")
+            arrow.setObjectName("DialogSubtitle")
+            for edit in (self.heard_input, self.write_input):
+                edit.setObjectName("DictEditInput")
+                edit.setMinimumHeight(38)
+                edit.returnPressed.connect(self.accept_edit)
+            fields.addWidget(self.heard_input, 1)
+            fields.addWidget(arrow)
+            fields.addWidget(self.write_input, 1)
+            self._first = self.heard_input
+        else:
+            self.word_input = QLineEdit(word)
+            self.word_input.setObjectName("DictEditInput")
+            self.word_input.setMinimumHeight(38)
+            self.word_input.returnPressed.connect(self.accept_edit)
+            fields.addWidget(self.word_input, 1)
+            self._first = self.word_input
+        layout.addLayout(fields)
+
+        self.error_label = QLabel("")
+        self.error_label.setObjectName("DictEditError")
+        self.error_label.setVisible(False)
+        layout.addWidget(self.error_label)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        cancel = QPushButton("Cancel")
+        cancel.setObjectName("SecondaryButton")
+        cancel.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel.clicked.connect(self.reject)
+        self.save_button = QPushButton("Save changes")
+        self.save_button.setObjectName("PrimaryButton")
+        self.save_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.save_button.setDefault(True)
+        self.save_button.clicked.connect(self.accept_edit)
+        buttons.addWidget(cancel)
+        buttons.addWidget(self.save_button)
+        layout.addLayout(buttons)
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().showEvent(event)
+        self._first.setFocus()
+        self._first.selectAll()
+
+    def value(self) -> str:
+        if self.is_rule:
+            return f"{' '.join(self.heard_input.text().split())} -> {' '.join(self.write_input.text().split())}"
+        return " ".join(self.word_input.text().split())
+
+    def accept_edit(self) -> str | None:
+        """Validate and save. Returns the error text (dialog stays open) or None (saved and closed)."""
+        if self.is_rule and not (self.heard_input.text().strip() and self.write_input.text().strip()):
+            error = "Fill in both boxes."
+        else:
+            error = self._on_save(self.value())
+        if error:
+            self.error_label.setText(error)
+            self.error_label.setVisible(True)
+            return error
+        self.accept()
+        return None
+
+
 class DictionaryRow(QFrame):
     """Dictionary row: word, category badge and hover actions (Edit / Pin / Delete).
 
-    Edit works inline: click the pencil or double-click the row. The word becomes a text box
-    pre-filled with the current entry (a phonetic rule is written ``heard -> corrected``).
-    Enter or the check saves, Esc or the cross cancels.
+    Edit opens a popup (click the pencil or double-click the row): one box for a word, two boxes with an
+    arrow for a ``heard -> corrected`` rule. Enter or Save changes saves, Esc or Cancel closes.
     """
 
     def __init__(
@@ -1036,33 +1136,21 @@ class DictionaryRow(QFrame):
         self.setObjectName("RowCard")
         self.setMouseTracking(True)
         self._hover = False
-        self._editing = False
+        self._dialog: DictionaryEditDialog | None = None
         self._on_edit = on_edit
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(16, 10, 16, 10)
         layout.setSpacing(12)
 
-        # Word text (swapped for an inline editor while editing)
-        self._word_lbl = QLabel(word.word)
+        # A rule reads "heard \u2192 written", like Wispr; the stored value stays "heard -> written".
+        shown = word.word.replace(" -> ", " \u2192 ")
+        self._word_lbl = QLabel(shown)
         self._word_lbl.setObjectName("DictWord")
         if highlight_query.strip():
             self._word_lbl.setTextFormat(Qt.TextFormat.RichText)
-            self._word_lbl.setText(highlight_matches(word.word, highlight_query)[0])
+            self._word_lbl.setText(highlight_matches(shown, highlight_query)[0])
         layout.addWidget(self._word_lbl)
-
-        self._editor = QLineEdit(word.word)
-        self._editor.setObjectName("DictEditInput")
-        self._editor.setPlaceholderText("word, or heard -> corrected")
-        self._editor.setVisible(False)
-        self._editor.returnPressed.connect(self._commit_edit)
-        self._editor.installEventFilter(self)
-        layout.addWidget(self._editor, 1)
-
-        self._error_lbl = QLabel("")
-        self._error_lbl.setObjectName("DictEditError")
-        self._error_lbl.setVisible(False)
-        layout.addWidget(self._error_lbl)
 
         # Category badge
         is_auto = word.category == "auto"
@@ -1106,73 +1194,21 @@ class DictionaryRow(QFrame):
         self._del_btn.clicked.connect(lambda: on_delete(word.id))
         layout.addWidget(self._del_btn)
 
-        # While editing: Save (check) and Cancel (cross)
-        self._save_btn = _DictIconButton(IconName.CHECK, "Save (Enter)", "save")
-        self._save_btn.setVisible(False)
-        self._save_btn.clicked.connect(self._commit_edit)
-        layout.addWidget(self._save_btn)
-        self._cancel_btn = _DictIconButton(IconName.CLOSE, "Cancel (Esc)", "cancel")
-        self._cancel_btn.setVisible(False)
-        self._cancel_btn.clicked.connect(self.cancel_edit)
-        layout.addWidget(self._cancel_btn)
-
     # ---- editing -----------------------------------------------------------
 
     def is_editing(self) -> bool:
-        return self._editing
+        return self._dialog is not None and self._dialog.isVisible()
 
     def begin_edit(self) -> None:
-        if self._editing or self._on_edit is None:
+        """Open the edit popup (non-blocking, parented to the window so a page refresh cannot delete it)."""
+        if self._on_edit is None or self.is_editing():
             return
-        self._editing = True
-        self._editor.setText(self.word.word)
-        self._error_lbl.setVisible(False)
-        self._word_lbl.setVisible(False)
-        self._tag.setVisible(False)
-        self._editor.setVisible(True)
-        for btn in (self._edit_btn, self._pin_btn, self._del_btn):
-            btn.setVisible(False)
-        self._save_btn.setVisible(True)
-        self._cancel_btn.setVisible(True)
-        self._editor.setFocus()
-        self._editor.selectAll()
+        self._dialog = DictionaryEditDialog(self.word.word, lambda text: self._on_edit(self.word.id, text), self.window())
+        self._dialog.open()
 
     def cancel_edit(self) -> None:
-        if not self._editing:
-            return
-        self._end_edit()
-
-    def _end_edit(self) -> None:
-        self._editing = False
-        self._editor.setVisible(False)
-        self._error_lbl.setVisible(False)
-        self._word_lbl.setVisible(True)
-        self._tag.setVisible(True)
-        self._save_btn.setVisible(False)
-        self._cancel_btn.setVisible(False)
-        if self._hover:
-            self._set_actions_visible(True)
-
-    def _commit_edit(self) -> None:
-        if not self._editing or self._on_edit is None:
-            return
-        text = " ".join(self._editor.text().split())
-        if text == self.word.word:  # nothing changed
-            self._end_edit()
-            return
-        error = self._on_edit(self.word.id, text)
-        if error:  # keep the editor open and say why
-            self._error_lbl.setText(error)
-            self._error_lbl.setVisible(True)
-            self._editor.setFocus()
-            return
-        # On success the page refreshes and rebuilds this row with the new word.
-
-    def eventFilter(self, obj, event) -> bool:
-        if obj is self._editor and event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
-            self.cancel_edit()
-            return True
-        return super().eventFilter(obj, event)
+        if self._dialog is not None:
+            self._dialog.reject()
 
     def mouseDoubleClickEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -1185,7 +1221,7 @@ class DictionaryRow(QFrame):
 
     def _set_actions_visible(self, visible: bool) -> None:
         for btn in (self._edit_btn, self._pin_btn, self._del_btn):
-            btn.setVisible(visible and not self._editing)
+            btn.setVisible(visible)
 
     def enterEvent(self, event) -> None:
         self._hover = True

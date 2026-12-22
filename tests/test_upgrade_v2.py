@@ -191,7 +191,7 @@ class TestWhisperAsr(unittest.TestCase):
             wav.write_bytes(b"RIFF")
             resp = MagicMock()
             resp.json.return_value = {"text": "theek hai"}
-            with patch("cadence.core.transcriber.httpx.post", return_value=resp) as post:
+            with patch("cadence.core.transcriber.httpx.Client.post", return_value=resp) as post:
                 text = Transcriber().transcribe(
                     wav,
                     {"asr_provider": "cloud_openai", "asr_cloud_model": "whisper-large-v3",
@@ -211,7 +211,7 @@ class TestWhisperAsr(unittest.TestCase):
             rate_limited = httpx.Response(429, request=httpx.Request("POST", "https://api.groq.com"))
             transcriber = Transcriber()
             settings = {"asr_provider": "cloud_openai", "llm_api_key": "gsk", "parakeet_model_dir": tmp}
-            with patch("cadence.core.transcriber.httpx.post", return_value=rate_limited), patch.object(
+            with patch("cadence.core.transcriber.httpx.Client.post", return_value=rate_limited), patch.object(
                 Transcriber, "_transcribe_parakeet_onnx", return_value="local text"
             ) as local:
                 self.assertEqual(transcriber.transcribe(wav, settings), "local text")
@@ -221,7 +221,7 @@ class TestWhisperAsr(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             wav = Path(tmp) / "a.wav"
             wav.write_bytes(b"RIFF")
-            with patch("cadence.core.transcriber.httpx.post", side_effect=httpx.ConnectError("down")):
+            with patch("cadence.core.transcriber.httpx.Client.post", side_effect=httpx.ConnectError("down")):
                 with self.assertRaises(TranscriberError):
                     Transcriber().transcribe(wav, {"asr_provider": "cloud_openai", "llm_api_key": "k"})
 

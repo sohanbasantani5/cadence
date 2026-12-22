@@ -48,6 +48,15 @@ def _match_trigger(words: list[str], index: int) -> tuple[str, int] | None:
     return None
 
 
+# "I am sorry for being late", "I'm so sorry about that", "I am actually on my way": the weak trigger is
+# ordinary speech here, never a self-correction, so nothing before it may be deleted.
+_NOT_A_CORRECTION_BEFORE = frozenset({
+    "am", "i'm", "im", "is", "are", "was", "were", "be", "been", "being", "feel", "felt", "so", "very",
+    "really", "truly", "terribly", "extremely", "quite", "not", "it's", "that's", "we're", "you're", "they're",
+})
+_NOT_A_CORRECTION_AFTER = frozenset({"for", "about", "that", "if", "but"})
+
+
 def _plausible_correction(tokens: list[str], index: int, trigger: str, length: int) -> bool:
     """Weak triggers need evidence that a replacement really follows."""
     if trigger not in _WEAK_TRIGGERS:
@@ -56,6 +65,8 @@ def _plausible_correction(tokens: list[str], index: int, trigger: str, length: i
     after_raw = tokens[index + length]
     after = _core(after_raw)
     if not after:
+        return False
+    if before in _NOT_A_CORRECTION_BEFORE or after in _NOT_A_CORRECTION_AFTER:
         return False
     if before.isdigit() or after.isdigit():
         return True
@@ -96,10 +107,232 @@ def _resolve_corrections(tokens: list[str]) -> list[str]:
     return tokens
 
 
+def _collapse_phrases(tokens: list[str]) -> None:
+    """Drop an immediately repeated 2-4 word phrase ("send it on send it on Thursday").
+
+    This is what a spoken self-correction leaves behind once "Tuesday, no wait" is removed.
+    Single-word repeats ("very very good") are left alone, and so is a repeat that follows a
+    sentence end ("I think so. I think so."), which may be deliberate.
+    """
+    i = 0
+    while i < len(tokens):
+        for n in (4, 3, 2):
+            if i + 2 * n > len(tokens) or tokens[i + n - 1][-1:] in ".!?":
+                continue
+            first = [_core(t) for t in tokens[i:i + n]]
+            if all(first) and first == [_core(t) for t in tokens[i + n:i + 2 * n]]:
+                del tokens[i + n:i + 2 * n]
+                break
+        else:
+            i += 1
+
+
+_RESTART_GLUE = frozenset({"sorry", "no", "wait", "mean", "i", "um", "uh", "oh", "okay", "ok"})
+_RESTART_BLOCKERS = frozenset({"and", "but", "or", "then", "so", "because", "also", "while", "when"})
+
+
+def _collapse_restarts(tokens: list[str]) -> None:
+    """A restart keeps only its second try: "the budget is four lakh 20 sorry the budget is four lakh
+    fifty thousand" -> "the budget is four lakh fifty thousand".
+
+    Needs the same 3+ words to start over within one sentence, with at most 4 other words in the
+    abandoned try plus optional glue ("sorry", "no", "I mean"). A conjunction in between ("I think it is
+    good and I think it is fine") means two real clauses, never a restart.
+    """
+    words = [_core(t) for t in tokens]
+    ends = [t[-1:] in ".!?" for t in tokens]  # does this token end a sentence?
+    i = 0
+    while i < len(tokens):
+        restarted = False
+        # Cheap exit: a restart needs the opening 3 words to come back within the next ~13 tokens.
+        window = words[i + 3:i + 16]
+        if len(window) >= 4 and words[i] and words[i] in window:
+            for n in (5, 4, 3):
+                head = words[i:i + n]
+                if len(head) < n or not all(head) or any(ends[i:i + n - 1]):
+                    continue
+                for gap in range(1, 9):
+                    j = i + n + gap
+                    if j + n > len(tokens):
+                        break
+                    between = words[i + n:j]
+                    if any(ends[i:j]) or any(w in _RESTART_BLOCKERS for w in between):
+                        break
+                    if sum(w not in _RESTART_GLUE for w in between) > 4:
+                        break
+                    if words[j:j + n] == head:
+                        del tokens[i:j]  # drop the abandoned try and the glue
+                        del words[i:j]
+                        del ends[i:j]
+                        restarted = True
+                        break
+                if restarted:
+                    break
+        if not restarted:
+            i += 1
+
+
 def _remove_fillers(tokens: list[str]) -> list[str]:
     kept = [t for t in tokens if _core(t) not in _FILLERS or t[:1].isdigit()]
     _collapse_stutters(kept)
+    _collapse_phrases(kept)
+    _collapse_restarts(kept)
     return kept
+
+
+# ---- spoken numbers -> digits (dates, lakh/crore amounts, percent) --------------------------
+_ONES = {w: i for i, w in enumerate(
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+    "fifteen sixteen seventeen eighteen nineteen".split())}
+_TENS = {w: 10 * (i + 2) for i, w in enumerate("twenty thirty forty fifty sixty seventy eighty ninety".split())}
+_ORD_ONES = {w: i + 1 for i, w in enumerate(
+    "first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth "
+    "fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth".split())}
+_ORD_TENS = {"twentieth": 20, "thirtieth": 30}
+_MONTHS = "january|february|march|april|may|june|july|august|september|october|november|december"
+_UNIT_WORDS = "one|two|three|four|five|six|seven|eight|nine"
+_NUM = (
+    rf"(?:(?:{'|'.join(_TENS)})(?:[ -](?:{_UNIT_WORDS}))?|{'|'.join(sorted(_ONES, key=len, reverse=True))}|\d{{1,3}})"
+)
+_ORD = (
+    rf"(?:(?:twenty|thirty)[ -](?:{'|'.join(list(_ORD_ONES)[:9])})|{'|'.join(sorted(_ORD_ONES, key=len, reverse=True))}"
+    rf"|twentieth|thirtieth)"
+)
+_DATE_WORDS = re.compile(rf"\b({_ORD})\s+of\s+({_MONTHS})\b", re.IGNORECASE)
+_DATE_DIGITS = re.compile(rf"\b(\d{{1,2}}(?:st|nd|rd|th))\s+of\s+({_MONTHS})\b", re.IGNORECASE)
+_AMOUNT = re.compile(
+    rf"\b({_NUM})\s+(crore|lakh|thousand)\b(?:\s+({_NUM})\s+(lakh|thousand)\b)?(?:\s+(?:rupees?|rs\.?))?",
+    re.IGNORECASE,
+)
+_PERCENT = re.compile(rf"\b({_NUM})\s+(?:percent|per cent)\b", re.IGNORECASE)
+# "day one", "step three", "chapter twelve", "take two": a label + a number word is a number.
+# "one of my friends" never matches because the anchor word has to come right before the number.
+_LABEL_NUMBER = re.compile(
+    rf"\b(day|days|step|chapter|part|episode|scene|take|version|level|week|round|phase|lesson|module|"
+    rf"session|slide|page|track|shot|clip|reel|video|figure|table|option|sprint|season)\s+({_NUM})\b(?!\s*(?:of|thousand|lakh|crore|point|hundred)\b)",
+    re.IGNORECASE,
+)
+_SCALE = {"crore": 10_000_000, "lakh": 100_000, "thousand": 1_000}
+
+
+def _parse_num(text: str) -> int:
+    parts = re.split(r"[ -]", text.lower().strip())
+    if parts[0].isdigit():
+        return int(parts[0])
+    return sum(_TENS.get(p, _ONES.get(p, 0)) for p in parts)
+
+
+def _ordinal(n: int) -> str:
+    suffix = "th" if 10 <= n % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
+def _indian_grouping(n: int) -> str:
+    """450000 -> '4,50,000' (last three digits, then pairs)."""
+    digits = str(n)
+    if len(digits) <= 3:
+        return digits
+    head, tail, groups = digits[:-3], digits[-3:], []
+    while len(head) > 2:
+        groups.insert(0, head[-2:])
+        head = head[:-2]
+    return ",".join(([head] if head else []) + groups + [tail])
+
+
+def _date_from_words(match: re.Match) -> str:
+    parts = re.split(r"[ -]", match.group(1).lower())
+    n = sum(_ORD_TENS.get(p) or _ORD_ONES.get(p) or _TENS.get(p, 0) for p in parts)
+    return f"{_ordinal(n)} of {match.group(2).capitalize()}" if 1 <= n <= 31 else match.group(0)
+
+
+def _amount(match: re.Match) -> str:
+    text = match.group(0)
+    rupees = bool(re.search(r"\b(?:rupees?|rs)\b", text, re.IGNORECASE))
+    unit, unit2 = match.group(2).lower(), (match.group(4) or "").lower()
+    if unit == "thousand" and not rupees:
+        return text  # "fifty thousand people" stays words; only money gets a symbol
+    total = _parse_num(match.group(1)) * _SCALE[unit]
+    if match.group(3):
+        if (unit, unit2) not in {("crore", "lakh"), ("lakh", "thousand")}:
+            return text
+        total += _parse_num(match.group(3)) * _SCALE[unit2]
+    return ("₹" if rupees else "") + _indian_grouping(total)
+
+
+_ORDINALS = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth")
+_ORDINAL_TOKEN = re.compile(rf"\b({'|'.join(_ORDINALS)})\b[,.:;]?", re.IGNORECASE)
+_MAX_ITEM_CHARS = 600  # the next ordinal must follow within this distance, or it is not the same list
+
+
+def _ordinal_chain(matches: list[re.Match], start: int) -> list[re.Match]:
+    """Ordinals in order from ``matches[start]`` on ("second, third, fourth..."), each close to the last."""
+    chain = [matches[start]]
+    first = _ORDINALS.index(matches[start].group(1).lower())
+    for m in matches[start + 1:]:
+        nxt = first + len(chain)
+        if nxt >= len(_ORDINALS):
+            break
+        if m.group(1).lower() == _ORDINALS[nxt] and m.start() - chain[-1].end() <= _MAX_ITEM_CHARS:
+            chain.append(m)
+    return chain
+
+
+def _sentence(text: str) -> str:
+    text = text.strip(" ,;:-")
+    if not text:
+        return ""
+    text = text[0].upper() + text[1:]
+    return text if text[-1] in ".!?" else text + "."
+
+
+def format_spoken_lists(text: str) -> str:
+    """"first ... second ... third ..." (at least three, in order) -> a numbered list.
+
+    The list may start at any ordinal and keeps the spoken numbers ("second, third, fourth" ->
+    2. 3. 4.), since people often skip "first". One or two ordinals ("fix the speed first, then the
+    accuracy") are ordinary speech and are never touched. The ordinal words are consumed, so a "second." that Whisper glued to the end of the
+    previous sentence lands on the right line. Text after the last item's first sentence follows
+    the list as a normal paragraph.
+    """
+    matches = list(_ORDINAL_TOKEN.finditer(text))
+    best: list[re.Match] = []
+    for k in range(len(matches)):
+        chain = _ordinal_chain(matches, k)
+        if len(chain) > len(best):  # the longest run wins; on a tie the earlier one is kept
+            best = chain
+    if len(best) < 3:
+        return text
+    items, rest = [], ""
+    start_number = _ORDINALS.index(best[0].group(1).lower()) + 1
+    for n, m in enumerate(best):
+        if n + 1 < len(best):
+            body = text[m.end():best[n + 1].start()]
+        else:
+            body = text[m.end():]
+            end = re.search(r"[.!?](?:\s|$)", body)
+            if end:
+                body, rest = body[:end.end()], body[end.end():].strip()
+        item = _sentence(body)
+        if not item:
+            return text  # an empty item: this is not a list
+        items.append(f"{start_number + n}. {item}")
+    lead = _sentence(text[:best[0].start()])
+    listing = "\n".join(([lead] if lead else []) + items)
+    return listing + ("\n\n" + rest if rest else "")
+
+
+def format_spoken_numbers(text: str) -> str:
+    """Spoken dates, lakh/crore amounts and percents -> digits ("twenty third of december" ->
+    "23rd of December", "four lakh fifty thousand rupees" -> "₹4,50,000", "fifty percent" -> "50%").
+
+    Conservative on purpose: every pattern needs its own anchor word (of <month>, lakh/crore,
+    rupees, percent), so ordinary speech like "one of them" is never touched.
+    """
+    text = _DATE_WORDS.sub(_date_from_words, text)
+    text = _DATE_DIGITS.sub(lambda m: f"{m.group(1)} of {m.group(2).capitalize()}", text)
+    text = _AMOUNT.sub(_amount, text)
+    text = _PERCENT.sub(lambda m: f"{_parse_num(m.group(1))}%", text)
+    return _LABEL_NUMBER.sub(lambda m: f"{m.group(1)} {_parse_num(m.group(2))}", text)
 
 
 def _drop_soft_fillers(text: str) -> str:
@@ -116,14 +349,21 @@ def _fix_spacing(text: str) -> str:
     return text.strip()
 
 
+_PROPER_DAYS = re.compile(
+    r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
+    r"january|february|april|june|july|september|october|november|december)\b"
+)
+
+
 def _capitalize(text: str) -> str:
-    for index, char in enumerate(text):
-        if char.isalpha():
-            text = text[:index] + char.upper() + text[index + 1:]
-            break
+    # Capitalise the first letter unless the text starts with a digit: "31st of March" must not
+    # become "31St". A leading quote or bracket is skipped over, as before.
+    text = re.sub(r"^([^A-Za-z0-9]*)([a-z])", lambda m: m.group(1) + m.group(2).upper(), text, count=1)
     text = re.sub(r"([.!?]\s+)([a-z])", lambda m: m.group(1) + m.group(2).upper(), text)
     text = re.sub(r"\bi\b", "I", text)
-    return text
+    # Days and months are always proper nouns. "may", "march" and "august" are left alone:
+    # they are also ordinary words.
+    return _PROPER_DAYS.sub(lambda m: m.group(1).capitalize(), text)
 
 
 def _looks_like_cli(text: str) -> bool:
@@ -154,7 +394,7 @@ def light_clean(text: str, *, dictionary_words: list[str] | tuple[str, ...] = ()
     normalized = _drop_soft_fillers(normalized)
     tokens = _resolve_corrections(normalized.split())
     tokens = _remove_fillers(tokens)
-    result = " ".join(tokens)
+    result = format_spoken_lists(format_spoken_numbers(" ".join(tokens)))
 
     user_rules = user_phonetic_rules(list(dictionary_words))
     if user_rules:
@@ -167,4 +407,4 @@ def light_clean(text: str, *, dictionary_words: list[str] | tuple[str, ...] = ()
     result = _capitalize(result)
     result = _ensure_final_period(result, target_app)
     result = polish_cli(result, target_app)
-    return " ".join(result.split())
+    return "\n".join(" ".join(line.split()) for line in result.split("\n"))  # keep list/paragraph breaks

@@ -553,6 +553,10 @@ class Database:
         cleaned = " ".join(word.strip().split())
         if not cleaned or len(cleaned) < 2:
             return False
+        if category == "auto" and "->" in cleaned:
+            heard, _, written = cleaned.partition("->")
+            if heard.lower().replace(" ", "") == written.lower().replace(" ", ""):
+                return False  # "Large v3 Turbo -> Large V3 Turbo": a case/spacing-only rule teaches nothing
         now = time.time()
         with self._lock, self._connect() as conn:
             existing = conn.execute(
@@ -682,8 +686,8 @@ class Database:
             ).fetchone()
             if row is None:
                 return "That word no longer exists."
-            if str(row["word"]).lower() == cleaned.lower():
-                return None  # unchanged (case-only or identical)
+            if str(row["word"]) == cleaned:
+                return None  # unchanged (a case-only edit like "groq api" -> "Groq API" still saves)
             clash = conn.execute(
                 "SELECT id FROM dictionary WHERE word = ? COLLATE NOCASE AND id != ?",
                 (cleaned, int(word_id)),

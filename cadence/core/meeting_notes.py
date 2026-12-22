@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Iterable
 
 from cadence.core.cleaner import TranscriptCleaner, build_providers
-from cadence.core.transcriber import Transcriber
+from cadence.core.transcriber import Transcriber, romanize_devanagari
 
 OVERVIEW_SECTIONS = (
     "Executive Summary",
@@ -187,7 +187,7 @@ def transcribe_meeting(
         match = re.search(r"chunk_(\d+)", path.name)
         index = int(match.group(1)) if match else len(chunks)
         try:
-            text = transcriber.transcribe(path, settings)
+            text = romanize_devanagari(transcriber.transcribe(path, settings))
         except Exception:  # noqa: BLE001 - one bad chunk must not lose the meeting
             text = ""
         chunks.append((index * chunk_seconds, text))

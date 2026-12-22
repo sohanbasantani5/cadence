@@ -114,6 +114,15 @@ _DEFAULT_FILES_WHISPER = (
 
 _DEFAULT_FILES_WHISPER_TURBO = _DEFAULT_FILES_WHISPER  # same layout, larger int8 graphs
 
+# fp16 graphs: ~10x faster than int8 on an NVIDIA GPU (0.3 s vs 3 s per 28 s window), slow on CPU.
+_DEFAULT_FILES_WHISPER_TURBO_GPU = (
+    ModelFile("config.json", "config.json"),
+    ModelFile("vocab.json", "vocab.json"),
+    ModelFile("added_tokens.json", "added_tokens.json"),
+    ModelFile("onnx/encoder_model_fp16.onnx", "encoder_model.onnx"),
+    ModelFile("onnx/decoder_model_merged_fp16.onnx", "decoder_model_merged.onnx"),
+)
+
 
 def _register(spec: ModelSpec) -> None:
     MODEL_REGISTRY[spec.id] = spec
@@ -179,14 +188,32 @@ _register(
         name="Whisper Large V3 Turbo (INT8)",
         repo_id="onnx-community/whisper-large-v3-turbo",
         size_mb=1085,
-        grade="A-",
-        speed_bars=5,
+        grade="A",
+        speed_bars=4,
         description=(
-            "Most accurate local option for Indian English and Hinglish. Works on CPU, "
-            "and much faster with the GPU pack."
+            "Most accurate local option for Indian English and Hinglish, for PCs without an "
+            "NVIDIA GPU (about 3-6 s per dictation on CPU). With a GPU, use the GPU version."
         ),
         asr_model_name="whisper",
         files=_DEFAULT_FILES_WHISPER_TURBO,
+        quantization=None,
+    )
+)
+
+_register(
+    ModelSpec(
+        id="whisper_large_v3_turbo_gpu",
+        name="Whisper Large V3 Turbo · GPU (FP16)",
+        repo_id="onnx-community/whisper-large-v3-turbo",
+        size_mb=1620,
+        grade="A",
+        speed_bars=10,
+        description=(
+            "Same accuracy as Turbo, about 0.3 s per dictation on an NVIDIA GPU. "
+            "Needs the GPU pack; very slow on CPU."
+        ),
+        asr_model_name="whisper",
+        files=_DEFAULT_FILES_WHISPER_TURBO_GPU,
         quantization=None,
     )
 )
@@ -491,3 +518,4 @@ def cleanup_incomplete_models(models_dir: Path | None = None) -> list[Path]:
             cleanup_partials(folder)
             removed.append(folder)
     return removed
+

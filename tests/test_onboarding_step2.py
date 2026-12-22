@@ -73,7 +73,7 @@ class TestStep2Wizard(unittest.TestCase):
         wizard = self._wizard()
         wizard.show()
         _APP.processEvents()
-        self.assertEqual(len(wizard._model_cards), 4)
+        self.assertEqual(len(wizard._model_cards), len(MODEL_REGISTRY))
         for card in wizard._model_cards:
             self.assertTrue(card._name.text())
             self.assertGreaterEqual(card.height(), OnboardingModelCard.MIN_HEIGHT)

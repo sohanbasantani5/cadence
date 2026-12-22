@@ -87,7 +87,7 @@ class TestCadenceCore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             wav = Path(tmp) / "audio.wav"
             save_pcm16_wav(wav, np.zeros(1600, dtype=np.int16))
-            with self.assertRaisesRegex(TranscriberError, "will not download"):
+            with self.assertRaisesRegex(TranscriberError, "No local model is set up"):
                 Transcriber().transcribe(wav, {"asr_provider": "parakeet_onnx"})
 
     def test_focus_guard_allows_terminals_and_blocks_unfocused_chrome(self) -> None:

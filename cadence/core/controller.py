@@ -18,6 +18,9 @@ from cadence.core.hotkeys import GlobalHotkeyManager
 from cadence.core.injector import copy_to_clipboard, inspect_focused_window, paste_text_if_focused
 from cadence.core.models import downloaded_models
 from cadence.core.transcriber import (
+    quietest_cut,  # re-exported: tests and callers import it from here
+    romanize_devanagari,
+    strip_nonspeech,
     Transcriber,
     TranscriberError,
     active_engine_label,
@@ -37,18 +40,6 @@ PREVIEW_COMMIT_AFTER = 8.0
 PREVIEW_COMMIT_MIN = 5.0
 PREVIEW_NO_MODEL = "Live preview needs a local model (download one in Models)."
 PREVIEW_LOADING = "Loading local model for live preview…"
-
-
-def quietest_cut(samples: np.ndarray, rate: int, start_s: float, end_s: float) -> int:
-    """Index of the quietest 20 ms frame between ``start_s`` and ``end_s`` (a word gap)."""
-    frame = int(rate * 0.02)
-    lo, hi = int(start_s * rate), min(samples.size, int(end_s * rate))
-    if hi - lo < frame * 2:
-        return min(samples.size, hi)
-    seg = samples[lo:hi].astype(np.float32)
-    count = seg.size // frame
-    energy = np.mean(seg[: count * frame].reshape(count, frame) ** 2, axis=1)
-    return lo + int(np.argmin(energy)) * frame + frame // 2
 
 
 def join_chunk_transcripts(chunks: dict[int, str], tail: str = "") -> str:
@@ -624,7 +615,8 @@ class CadenceController:
 
     def _asr_prompt(self) -> str:
         """Hinglish + dictionary hint for cloud Whisper (ignored by local Parakeet)."""
-        return build_whisper_prompt(self.db.get_dictionary_words_list(), starter_priority_terms())
+        english_only = self.db.get_setting("asr_language", "auto") == "en"
+        return build_whisper_prompt(self.db.get_dictionary_words_list(), starter_priority_terms(), english_only)
 
     # ------------------------------------------------------------------
     # Live Preview pill
@@ -660,7 +652,9 @@ class CadenceController:
             self._emit_preview(PREVIEW_LOADING, True)
         rate = self.recorder.sample_rate
         committed, commit_at, last = "", 0, ""
-        while not stop.wait(PREVIEW_INTERVAL) and self.recorder.is_recording:
+        wait = PREVIEW_INTERVAL
+        while not stop.wait(wait) and self.recorder.is_recording:
+            started = time.perf_counter()
             audio, _ = self.recorder.samples_since(0)
             window = audio[commit_at:]
             if window.size < rate * 0.4:
@@ -679,7 +673,9 @@ class CadenceController:
             except Exception as exc:  # noqa: BLE001 - preview is best effort
                 _LOG.warning("live preview pass failed: %s", exc)
                 continue
-            text = f"{committed} {live}".strip()
+            # A slow model (Whisper on CPU, 3-6 s a pass) must not queue passes back to back.
+            wait = max(PREVIEW_INTERVAL, time.perf_counter() - started)
+            text = strip_nonspeech(romanize_devanagari(f"{committed} {live}".strip()))
             if text and text != last and not stop.is_set():
                 last = text
                 self._emit_preview(text)

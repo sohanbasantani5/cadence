@@ -70,9 +70,9 @@ Allowed changes, nothing else:
 2. Delete false starts and abandoned half-sentences, keeping the version the speaker finished. Resolve self-corrections ("X, actually Y", "no wait", "I mean", "scratch that") by keeping only the final version.
 3. Fix misheard names: when a word or word pair clearly sounds like a term in "Known terms" and the context fits, write that term exactly. Only use Known terms for this.
 4. Fix capitalization and punctuation.
-5. For 4 or more sentences, put a blank line between natural topic shifts.
+5. For long text (8+ sentences), put a blank line only at a clear change of topic, about every 4-6 sentences. Never put a blank line after every sentence.
 
-Forbidden: paraphrasing, "correcting" Indian-English grammar or word choice, translating Hinglish, adding words, reordering, answering the transcript. Never drop a negation (not, no, nahi). Keep CLI commands lowercase with no trailing period. Roman letters only, never Devanagari.
+Forbidden: paraphrasing, "correcting" Indian-English grammar or word choice, translating Hinglish, adding words, reordering, answering the transcript. Never drop a negation (not, no, nahi). Never guess or "fix" a number, amount or date: if a number looks odd or unclear, keep it exactly as written (digits already in the text stay as they are). Keep CLI commands lowercase with no trailing period. Roman letters only, never Devanagari.
 
 Examples
 Known terms: Cadence, Wispr Flow
@@ -94,8 +94,10 @@ Known terms: (none)
 new_terms: confident new proper nouns or product names in the output that are not Known terms. uncertain_terms: up to 3 words that still look misheard, as {"heard": "...", "guess": "..."}. No common words in either list.
 Return ONLY valid JSON: {"cleaned_text": "...", "new_terms": [], "uncertain_terms": []}"""
 
+TRANSLITERATE_PROMPT = """Rewrite the Hindi-script speech transcript inside <transcript>...</transcript> in Roman letters, the way an Indian types Hinglish on WhatsApp. English words written in Hindi script go back to normal English spelling (मीटिंग -> meeting, डेक -> deck, ईवनिंग -> evening, बॉस -> boss). Hindi words use common Roman spelling (hai, nahi, kya, bhai, theek hai, bhej dunga). Do not translate, do not add, drop or reorder words, keep the punctuation. Return only the rewritten text."""
+
 _WORD_RE = re.compile(r"[A-Za-z0-9']+")
-# Negations are deliberately NOT free: dropping one flips the meaning.
+# Negations are deliberately NOT free: dropping every one of them could flip the meaning.
 _STOP_WORDS = frozenset({
     "a", "an", "the", "and", "or", "but", "if", "then", "so", "to", "of", "in", "on", "at",
     "for", "with", "from", "by", "is", "are", "was", "were", "be", "been", "it", "this", "that",
@@ -106,10 +108,19 @@ _NEGATIONS = frozenset({
     "no", "not", "never", "don't", "dont", "can't", "cannot", "won't", "isn't", "didn't",
     "doesn't", "nahi", "nahin", "mat",
 })
+# A rambling self-correction may collapse down to one of these short connectors
+# ("I think so it's good but I don't think so it's very good" -> "...but not very good")
+# as long as fewer words come out than went in. No new content word is ever on this list.
+_SAFE_CONNECTORS = _STOP_WORDS | {"not", "no", "now"}
 _SOUND_CLOSE = 0.6  # SequenceMatcher ratio: "adence"/"cadence" 0.92, "parakid"/"parakeet" 0.67
+_SAME_WORD = 0.85  # "compare"/"compared", "sakta"/"sakat": a word-form fix, not a new word
+# Groq's chat models write curly quotes/dashes; Whisper and the deterministic baseline don't.
+# Left uncollapsed, "don't" (baseline) vs "don't" (LLM) look like two different words.
+_SMART_PUNCT = str.maketrans("\u2018\u2019\u201c\u201d\u2013\u2014", "''\"\"--")
 
 
 def _substantive_words(text: str) -> list[str]:
+    text = text.translate(_SMART_PUNCT)
     return [w.lower() for w in _WORD_RE.findall(text) if w.lower() not in _STOP_WORDS]
 
 
@@ -117,34 +128,162 @@ def _ratio(a: str, b: str) -> float:
     return SequenceMatcher(None, a, b).ratio()
 
 
-def light_output_is_safe(output: str, baseline: str, allowed_terms: list[str] | tuple[str, ...] = ()) -> bool:
-    """Bounded guard for the Light LLM edit.
+def _word_spans(text: str) -> list[tuple[str, int, int]]:
+    """Content words with their positions (the smart-punctuation map keeps every index)."""
+    text = text.translate(_SMART_PUNCT)
+    return [
+        (m.group(0).lower(), m.start(), m.end())
+        for m in _WORD_RE.finditer(text)
+        if m.group(0).lower() not in _STOP_WORDS
+    ]
 
-    Allowed: punctuation/casing, deleting fillers and false starts (at most a fifth of the
-    content words, never a negation), and swapping a misheard word for a sound-alike word
-    from ``allowed_terms`` ("WSPR" -> "Wispr", "Adence" -> "Cadence"). Anything else
-    (new words, paraphrase, reordering) fails and the caller keeps deterministic Light.
+
+def _vocab_words(allowed_terms: list[str] | tuple[str, ...]) -> set[str]:
+    return {w.lower() for term in allowed_terms for w in _WORD_RE.findall(term)}
+
+
+def _edit_is_safe(removed: list[str], added: list[str], vocab: set[str], near: list[str], at_end: bool = False) -> bool:
+    """Is one word-level edit the LLM made to the transcript allowed?
+
+    ``removed``/``added`` are the lowercase content words on each side of the edit, ``near`` the
+    words right beside it in the LLM's text (a known term's other word lives there).
+    """
+    if not added:  # a filler, stutter or short false start; a false start never ends the text
+        return len(removed) <= (1 if at_end else 5)
+    in_vocab = all(w in vocab for w in added)
+    if not removed:  # only the missing part of a known term ("DaVinci" -> "DaVinci Resolve")
+        return in_vocab and any(w in vocab for w in near)
+    if len(added) <= len(removed) and all(w in _SAFE_CONNECTORS for w in added):
+        return True  # a rambling self-correction collapsed into a short connector
+    if in_vocab and _ratio("".join(added), "".join(removed)) >= _SOUND_CLOSE:
+        return True  # a known term judged on its joined spelling: "wispf log" -> "wispr flow"
+    if in_vocab and len(added) <= 2 and any(w in vocab for w in near):
+        return True  # "davinci well" -> "davinci resolve": the neighbouring word is the same term
+    return all(
+        any(_ratio(w, r) >= _SAME_WORD for r in removed)  # "compare" -> "compared"
+        or (w in vocab and any(_ratio(w, r) >= _SOUND_CLOSE for r in removed))  # "adence" -> "cadence"
+        for w in added
+    )
+
+
+def _opcodes(baseline: str, output: str):
+    base_t, out_t = _word_spans(baseline), _word_spans(output)
+    matcher = SequenceMatcher(None, [w for w, _, _ in base_t], [w for w, _, _ in out_t], autojunk=False)
+    return base_t, out_t, matcher.get_opcodes()
+
+
+def _edit_parts(base_t, out_t, i1, i2, j1, j2):
+    removed = [w for w, _, _ in base_t[i1:i2]]
+    added = [w for w, _, _ in out_t[j1:j2]]
+    near = [out_t[k][0] for k in (j1 - 1, j2) if 0 <= k < len(out_t)]
+    return removed, added, near
+
+
+def merge_safe_edits(output: str, baseline: str, allowed_terms: list[str] | tuple[str, ...] = ()) -> str:
+    """Keep the LLM's punctuation, capitals and every SAFE word edit; undo each unsafe edit.
+
+    Whole-answer rejection threw away good capitals and punctuation whenever one edit was bad
+    (the model turning "film words" into "film burn", a guessed number, a rewritten clause). Here
+    every edit is judged on its own and an unsafe one is replaced by the transcript's own words.
+    """
+    base_t, out_t, ops = _opcodes(baseline, output)
+    vocab = _vocab_words(allowed_terms)
+    baseline_s = baseline.translate(_SMART_PUNCT)
+    edits: list[tuple[int, int, str]] = []
+    for tag, i1, i2, j1, j2 in ops:
+        if tag == "equal":
+            continue
+        removed, added, near = _edit_parts(base_t, out_t, i1, i2, j1, j2)
+        if _edit_is_safe(removed, added, vocab, near, j1 >= len(out_t)):
+            continue
+        original = baseline_s[base_t[i1][1]:base_t[i2 - 1][2]] if removed else ""
+        if added:
+            start, end = out_t[j1][1], out_t[j2 - 1][2]
+        else:  # a bad deletion: put the transcript's words back where they were
+            start = end = out_t[j1 - 1][2] if j1 > 0 else 0  # right after the previous word,
+            original = (" " + original) if j1 > 0 else original + " "  # so never after its full stop
+        edits.append((start, end, original))
+    for start, end, text in reversed(edits):
+        output = output[:start] + text + output[end:]
+    return output
+
+
+_LIST_LINE = re.compile(r"^(\d{1,2})\. (.+)$")
+
+
+def restore_list_layout(output: str, baseline: str) -> str:
+    """Give back the numbered list the deterministic pass built when the LLM flattened it into prose.
+
+    The LLM sees "2. ... 3. ..." and often rewrites it as plain sentences. Each baseline item is
+    matched, in order, to the output sentence it became (word overlap ratio >= 0.6); the layout of the
+    baseline (lead line, numbered lines, closing paragraph) is rebuilt around the LLM's own sentences,
+    so its punctuation and capitals are kept. If any item has no match, the LLM text is left alone.
+    """
+    base_lines = baseline.split("\n")
+    items = [(i, m) for i, line in enumerate(base_lines) if (m := _LIST_LINE.match(line.strip()))]
+    if len(items) < 3 or re.search(r"(?m)^\s*\d{1,2}\. ", output):
+        return output  # no list to restore, or the LLM kept it
+    sentences = [x for x in re.split(r"(?<=[.!?])\s+", " ".join(output.split())) if x]
+    words = lambda t: [w.lower() for w in _WORD_RE.findall(t.translate(_SMART_PUNCT))]
+    used, mapped, pos = set(), {}, 0
+    for idx, m in items:
+        target = words(m.group(2))
+        for k in range(pos, len(sentences)):
+            if SequenceMatcher(None, target, words(sentences[k]), autojunk=False).ratio() >= 0.6:
+                mapped[idx], pos = (m.group(1), sentences[k]), k + 1
+                used.add(k)
+                break
+        else:
+            return output  # an item could not be found: keep the LLM text as it is
+    first_item = min(mapped)
+    last_k = max(used)
+    lead = " ".join(sentences[k] for k in range(len(sentences)) if k < min(used))
+    tail = " ".join(sentences[k] for k in range(last_k + 1, len(sentences)))
+    lines = ([lead] if lead else []) + [f"{num}. {text}" for _, (num, text) in sorted(mapped.items())]
+    if base_lines[:first_item] and not lead:
+        lines = base_lines[:first_item] + lines
+    return "\n".join(lines) + ("\n\n" + tail if tail else "")
+
+
+def tidy_paragraphs(text: str) -> str:
+    """Undo a blank line after every sentence: fewer than ~2.5 sentences per paragraph is re-flowed
+    into paragraphs of four sentences. A sensible layout from the model is left as it is."""
+    paras = [p for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
+    sentences = len(re.findall(r"[.!?](?:\s|$)", text))
+    if len(paras) >= 3 and sentences / len(paras) < 2.5:
+        return paragraphize(" ".join(" ".join(p.split()) for p in paras))
+    return "\n\n".join(paras)
+
+
+def light_output_is_safe(output: str, baseline: str, allowed_terms: list[str] | tuple[str, ...] = ()) -> bool:
+    """Final safety net for the Light LLM edit (``merge_safe_edits`` has already undone unsafe edits).
+
+    Allowed: punctuation/casing; deleting fillers and false starts (a run of at most 5 content words,
+    at most a third of all of them); collapsing a rambling self-correction into a short connector;
+    swapping a misheard word for a known term or a near-identical word-form. Anything else (new
+    words, paraphrase, reordering) fails and the caller keeps the deterministic Light text.
     """
     if not output.strip():
         return False
-    base, out = _substantive_words(baseline), _substantive_words(output)
+    base_t, out_t, ops = _opcodes(baseline, output)
+    base, out = [w for w, _, _ in base_t], [w for w, _, _ in out_t]
     if base == out:
         return True
-    if sum(w in _NEGATIONS for w in out) < sum(w in _NEGATIONS for w in base):
-        return False
-    vocab = {w.lower() for term in allowed_terms for w in _WORD_RE.findall(term)}
-    kept = 0
-    for tag, i1, i2, j1, j2 in SequenceMatcher(None, base, out, autojunk=False).get_opcodes():
+    if any(w in _NEGATIONS for w in base) and not any(w in _NEGATIONS for w in out):
+        return False  # every negation gone: could flip a negative statement positive
+    vocab = _vocab_words(allowed_terms)
+    deleted = 0
+    for tag, i1, i2, j1, j2 in ops:
         if tag == "equal":
-            kept += i2 - i1
             continue
-        removed = base[i1:i2]
-        for word in out[j1:j2]:
-            if word not in vocab or not any(_ratio(word, r) >= _SOUND_CLOSE for r in removed):
-                return False
-            kept += 1
-    # ponytail: a fifth of content words may go (false starts); a clause-level check needs the audio
-    return kept > 0 and len(base) - kept <= max(2, len(base) // 5)
+        removed, added, near = _edit_parts(base_t, out_t, i1, i2, j1, j2)
+        if not _edit_is_safe(removed, added, vocab, near, j1 >= len(out_t)):
+            return False
+        if not added:
+            deleted += len(removed)
+    # ponytail: a third of content words may go (false starts, restatements); a clause-level
+    # check needs the audio
+    return bool(out) and deleted <= max(2, len(base) // 3)
 
 
 @lru_cache(maxsize=4)
@@ -195,16 +334,26 @@ def relevant_terms(text: str, dictionary_words: list[str], limit: int = 40) -> l
 
 def _light_polish(text: str, dictionary_words: list[str], target_app: str) -> str:
     """Deterministic Light per paragraph so the LLM's blank-line breaks survive."""
+    text = text.replace("\u2011", "-").replace("\u2010", "-")  # model's non-breaking hyphen ("b\u2011roll")
     paras = [p for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
-    return "\n\n".join(light_clean(p, dictionary_words=dictionary_words, target_app=target_app) for p in paras)
+    return "\n\n".join(
+        "\n".join(
+            light_clean(line, dictionary_words=dictionary_words, target_app=target_app)
+            for line in p.split("\n") if line.strip()
+        )
+        for p in paras
+    )
 
 
-# Fast non-reasoning Groq models, best quality first. Used when the configured model is a
-# reasoning model (slow) or is not on the key.
+# Groq retires models without notice (Llama 3.x vanished from the free tier in Dec 2026, which made
+# every cleanup call fail with 404). When the saved model is not on the key, the first of these that is
+# listed is used, best first; any "llama-*-versatile/instant" is a last resort for older accounts.
 _FAST_GROQ_MODELS = (
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+    "qwen/qwen3.8-27b",
     "llama-3.3-70b-versatile",
     "llama-3.1-8b-instant",
-    "gemma2-9b-it",
 )
 
 _DEVANAGARI = re.compile(r"[\u0900-\u097F]")
@@ -232,13 +381,27 @@ def polish_cli(text: str, target_app: str = "") -> str:
 
 
 def apply_phonetic_repairs(text: str, rules: dict[str, str]) -> str:
-    """Replace known mishearings (case-insensitive, whole words/phrases) with the right spelling."""
+    """Replace known mishearings (case-insensitive, whole words/phrases) with the right spelling.
+
+    Idempotent: Cadence applies the same rules several times to one dictation, so a rule whose
+    written form still contains its heard phrase ("Large V3 Turbo -> Whisper Large v3 Turbo") must not
+    fire again on text that already holds the written form, or it adds "Whisper" on every pass.
+    """
     out = text
     for heard, corrected in sorted(rules.items(), key=lambda kv: -len(kv[0])):
         if not heard:
             continue
         pattern = re.compile(r"(?<![A-Za-z0-9])" + re.escape(heard) + r"(?![A-Za-z0-9])", re.IGNORECASE)
-        out = pattern.sub(corrected, out)
+        offset = corrected.lower().find(heard.lower())  # where the heard phrase sits inside its own output
+
+        def _replace(match: re.Match, corrected=corrected, offset=offset) -> str:
+            if offset >= 0:
+                start = match.start() - offset
+                if start >= 0 and out[start:start + len(corrected)].lower() == corrected.lower():
+                    return match.group(0)  # already the corrected text: leave it
+            return corrected
+
+        out = pattern.sub(_replace, out)
     return out
 
 
@@ -371,7 +534,7 @@ class TranscriptCleaner:
 
     def _groq_model(self, configured: str) -> str:
         """Keep the user's Groq model unless it is a slow reasoning model or not on the key."""
-        if "gpt-oss" not in configured and (not self._groq_available or configured in self._groq_available):
+        if not self._groq_available or configured in self._groq_available:
             return configured
         return self._fast_groq_model or configured
 
@@ -421,6 +584,8 @@ class TranscriptCleaner:
         # openai/gpt-oss-* is a reasoning model: keep its thinking short.
         if "gpt-oss" in model:
             payload["reasoning_effort"] = "low"
+        elif "qwen3" in model:
+            payload["reasoning_effort"] = "none"  # no hidden thinking: ~0.5 s instead of several
         url = f"{provider.base_url}/chat/completions"
         resp = self._client.post(url, headers=headers, json=payload, timeout=timeout)
         if resp.status_code == 400 and "reasoning_effort" in payload:
@@ -436,6 +601,29 @@ class TranscriptCleaner:
             resp = self._client.post(url, headers=headers, json=payload, timeout=timeout)
         resp.raise_for_status()
         return str(resp.json()["choices"][0]["message"]["content"] or "")
+
+    def _transliterate(self, text: str, settings: dict[str, str]) -> str:
+        """Hindi script -> natural Roman Hinglish with the fast LLM; letter rules as the fallback."""
+        from cadence.core.transcriber import romanize_devanagari
+
+        deadline = time.monotonic() + 3.0
+        words = len(text.split())
+        for provider in build_providers(settings):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.05:
+                break
+            try:
+                out = self._complete(
+                    provider, TRANSLITERATE_PROMPT, f"<transcript>\n{text}\n</transcript>",
+                    200 + len(text), timeout=min(2.5, remaining),
+                ).strip().strip('"')
+            except Exception as exc:  # 401 / 429 / timeout -> next provider, then rules
+                _LOG.warning("transliteration via %s failed: %s", provider.name, exc)
+                continue
+            # Guard: Roman only, about the same number of words (no translation or summary).
+            if out and not _DEVANAGARI.search(out) and 0.6 * words <= len(out.split()) <= 1.5 * words + 2:
+                return out
+        return romanize_devanagari(text)
 
     def clean(
         self,
@@ -462,6 +650,9 @@ class TranscriptCleaner:
         llm_wanted = level == "medium" or settings.get("enable_llm_cleanup", "false").lower() == "true"
         if legacy_only:
             llm_wanted = settings.get("llm_enabled", "true").lower() == "true"
+
+        if _DEVANAGARI.search(raw_text):
+            raw_text = self._transliterate(raw_text, settings)
 
         # User "heard -> write as" rules apply immediately, before and after the LLM.
         user_rules = user_phonetic_rules(dictionary_words)
@@ -493,7 +684,7 @@ class TranscriptCleaner:
         user_prompt = (
             f"Active App: {target_app or 'Unknown'}\n"
             f"Known terms: {dict_block}\n"
-            f"<transcript>\n{raw_text}\n</transcript>"
+            f"<transcript>\n{baseline if level == 'light' else raw_text}\n</transcript>"
         )
         # Room for the full cleaned text + JSON wrapper (~4 chars/token).
         max_tokens = 400 + len(raw_text) // 2
@@ -537,6 +728,8 @@ class TranscriptCleaner:
                 continue
 
             if level == "light":
+                result.cleaned_text = merge_safe_edits(result.cleaned_text, baseline, terms)
+                result.cleaned_text = restore_list_layout(result.cleaned_text, baseline)
                 if not light_output_is_safe(result.cleaned_text, baseline, terms):
                     _LOG.info("light LLM output rejected by guard; using deterministic Light")
                     return CleanResult(
@@ -545,7 +738,7 @@ class TranscriptCleaner:
                         provider="light",
                         error="LLM output rejected by Light guard.",
                     )
-                result.cleaned_text = _light_polish(result.cleaned_text, dictionary_words, target_app)
+                result.cleaned_text = _light_polish(tidy_paragraphs(result.cleaned_text), dictionary_words, target_app)
                 result.new_terms = [t for t in result.new_terms if t.lower() not in known]
                 result.uncertain_terms = [
                     u for u in result.uncertain_terms if u["heard"].lower() not in known
