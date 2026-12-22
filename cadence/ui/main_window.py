@@ -2314,7 +2314,7 @@ class SettingsDialog(QDialog):
         ll.addWidget(self._llm_base_url)
 
         ll.addWidget(QLabel("Model"))
-        self._llm_model = QLineEdit(s.get("llm_model", "openai/gpt-oss-20b"))
+        self._llm_model = QLineEdit(s.get("llm_model", "llama-3.3-70b-versatile"))
         ll.addWidget(self._llm_model)
 
         ll.addWidget(QLabel("1. Groq API key (primary, fastest)"))

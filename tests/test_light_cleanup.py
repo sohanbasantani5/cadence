@@ -140,6 +140,71 @@ class TestLightGuard(unittest.TestCase):
     def test_guard_rejects_reordering(self) -> None:
         self.assertFalse(light_output_is_safe("Jane send it to.", "Send it to Jane."))
 
+    def test_guard_accepts_sound_alike_known_terms(self) -> None:
+        terms = ["Cadence", "Wispr Flow", "Parakeet"]
+        self.assertTrue(light_output_is_safe(
+            "So the Cadence app is working, but not as good as Wispr Flow.",
+            "So the character. Adence app is working but not as good as WSPR flow.", terms,
+        ))
+        self.assertTrue(light_output_is_safe("The Parakeet model is slow.", "The padakeeth model is slow.", terms))
+
+    def test_guard_rejects_unknown_or_unrelated_swaps(self) -> None:
+        # Known term, but nothing in the audio sounds like it.
+        self.assertFalse(light_output_is_safe("Send it to Cadence.", "Send it to Jane.", ["Cadence"]))
+        # Sound-alike, but not a known term.
+        self.assertFalse(light_output_is_safe("The parrot model is slow.", "The padakeeth model is slow."))
+
+    def test_guard_rejects_dropped_negation_and_big_deletions(self) -> None:
+        self.assertFalse(light_output_is_safe("It is working.", "It is not working."))
+        base = "We should meet tomorrow office review design team deadline friday budget."
+        self.assertFalse(light_output_is_safe("We should meet tomorrow.", base))
+
+    def test_relevant_terms_finds_misheard_names(self) -> None:
+        from cadence.core.database import starter_terms
+        from cadence.core.cleaner import relevant_terms
+
+        terms = relevant_terms("the character. Adence app versus WSPR flow and padakeeth", starter_terms())
+        for expected in ("Cadence", "Wispr Flow", "Parakeet"):
+            self.assertIn(expected, terms)
+        started = time.perf_counter()
+        relevant_terms(" ".join(["working on the new design with the team today"] * 30), starter_terms())
+        self.assertLess(time.perf_counter() - started, 0.15)
+
+    def test_light_llm_fix_reaches_output_with_paragraphs(self) -> None:
+        from cadence.core.database import starter_terms
+
+        reply = (
+            '{"cleaned_text": "So the Cadence app is working.\\n\\nBut not as good as Wispr Flow.",'
+            ' "new_terms": [], "uncertain_terms": []}'
+        )
+        cleaner = TranscriptCleaner()
+        try:
+            with mock.patch.object(cleaner, "_complete", return_value=reply) as complete:
+                result = cleaner.clean(
+                    "so the character. Adence app is working but not as good as WSPR flow",
+                    dictionary_words=starter_terms(),
+                    target_app="",
+                    settings=_settings(enable_llm_cleanup="true", llm_api_key="test"),
+                )
+        finally:
+            cleaner.close()
+        self.assertEqual(result.provider, "groq")
+        self.assertEqual(result.cleaned_text, "So the Cadence app is working.\n\nBut not as good as Wispr Flow.")
+        prompt = complete.call_args.args[2]
+        self.assertIn("Wispr Flow", prompt)
+        self.assertLess(len(prompt), 1500)  # only relevant terms, not the whole dictionary
+
+    def test_groq_keeps_configured_model_unless_reasoning(self) -> None:
+        cleaner = TranscriptCleaner()
+        cleaner._groq_available = {"llama-3.3-70b-versatile", "llama-3.1-8b-instant"}
+        cleaner._fast_groq_model = "llama-3.3-70b-versatile"
+        try:
+            self.assertEqual(cleaner._groq_model("llama-3.1-8b-instant"), "llama-3.1-8b-instant")
+            self.assertEqual(cleaner._groq_model("openai/gpt-oss-20b"), "llama-3.3-70b-versatile")
+            self.assertEqual(cleaner._groq_model("retired-model"), "llama-3.3-70b-versatile")
+        finally:
+            cleaner.close()
+
 
 class TestCtrlAltShortcut(unittest.TestCase):
     def _others(self) -> dict[str, str]:
