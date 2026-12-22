@@ -107,6 +107,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "launch_at_startup": "true",  # ON by default per spec
     # UI & Experience
     "theme": "warm_cream",  # "warm_cream" (default) or "warm_espresso"
+    "ui_design": "refined",  # "refined" (brand-indigo layout) or "classic" (the original look)
     "sound_cues": "true",  # ON by default per spec
     "pill_position": "",  # "x,y" offset of the dragged pill from the primary screen's top-left; "" = bottom-center
     "pill_mode": "dynamic",  # "dynamic" (Wave Only) or "live_preview" (Wave + Live Preview)

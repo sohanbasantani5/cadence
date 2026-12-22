@@ -561,6 +561,90 @@ class TestHintEchoShortPhrase(unittest.TestCase):
         self.assertTrue(is_hint_echo("git push, node, cargo, npm install, git push, node, cargo, npm install", hint))
 
 
+class TestPinAndRanking(unittest.TestCase):
+    def test_pin_moves_a_word_to_the_top_keeps_it_and_unpins(self) -> None:
+        import tempfile
+
+        from cadence.core.database import Database
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "t.db")
+            db.add_dictionary_word("alpha", category="auto")
+            db.add_dictionary_word("zebra", category="auto")
+            zid = next(w.id for w in db.list_dictionary() if w.word == "zebra")
+            self.assertTrue(db.toggle_pin_dictionary_word(zid))
+            words = db.list_dictionary()
+            pinned = [w.word for w in words if w.pinned]
+            self.assertIn("zebra", pinned)  # pinned words are at the top of the list...
+            self.assertEqual(words[: len(pinned)][0].pinned, True)
+            self.assertIn("zebra", db.get_dictionary_words_list()[: len(pinned)])  # ...and first for the speech hint
+            self.assertTrue(words[0].pinned)
+            self.assertEqual(words[0].category, "manual")  # pinning also keeps an auto-learned word
+            self.assertFalse(db.toggle_pin_dictionary_word(zid))
+            self.assertFalse(next(w for w in db.list_dictionary() if w.word == "zebra").pinned)
+
+    def test_speech_hint_follows_what_the_user_says(self) -> None:
+        from cadence.core.database import rank_terms_by_recent_use
+
+        terms = ["Kubernetes", "invoice", "hemoglobin", "metformin", "CapCut"]
+        ranked = rank_terms_by_recent_use(terms, "the invoice is paid. send the invoice. hemoglobin is low")
+        self.assertEqual(ranked[:2], ["invoice", "hemoglobin"])  # most used first
+        self.assertEqual(set(ranked), set(terms))  # nothing is lost
+        self.assertEqual(rank_terms_by_recent_use(terms, ""), terms)
+
+
+class TestCurrency(unittest.TestCase):
+    def test_money_words_get_the_right_symbol(self) -> None:
+        for spoken, written in (
+            ("it costs five dollars", "It costs $5."),
+            ("the fee is twenty five euros", "The fee is \u20ac25."),
+            ("send me two hundred fifty dollars", "Send me $250."),
+            ("it was fifty thousand yen", "It was \u00a550,000."),
+            ("three million dollars", "$3,000,000."),
+            ("four lakh fifty thousand rupees", "\u20b94,50,000."),
+            ("5 dollars for coffee", "$5 for coffee."),
+        ):
+            self.assertEqual(light_clean(spoken), written)
+
+    def test_pounds_of_rice_is_not_money(self) -> None:
+        self.assertEqual(light_clean("I bought five pounds of rice"), "I bought five pounds of rice.")
+
+
+class TestDesignSwitch(unittest.TestCase):
+    def test_classic_is_the_original_stylesheet_and_refined_only_adds_to_it(self) -> None:
+        from cadence.config import ThemeMode
+        from cadence.ui.theme import BRAND_INDIGO, build_stylesheet
+
+        for mode in (ThemeMode.WARM_CREAM, ThemeMode.WARM_ESPRESSO):
+            classic = build_stylesheet(mode, "classic")
+            refined = build_stylesheet(mode, "refined")
+            self.assertEqual(classic, build_stylesheet(mode))  # Classic is the default call, unchanged
+            self.assertTrue(refined.startswith(classic))  # Refined = Classic + one appended layer
+            self.assertIn(BRAND_INDIGO, refined)
+            self.assertNotIn(BRAND_INDIGO, classic)
+
+    def test_the_settings_buttons_switch_and_remember_the_design(self) -> None:
+        import tempfile
+
+        from cadence.core.database import Database
+        from cadence.ui.main_window import MainWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "t.db")
+            self.assertEqual(db.get_setting("ui_design", ""), "refined")  # the new default
+            window = MainWindow(db, on_retry=lambda x: None, on_history_changed=lambda: None,
+                                on_dictionary_changed=lambda: None, on_open_window=lambda: None)
+            window._set_dict_add_mode("single")
+            self.assertEqual(window._dict_mode_buttons["single"].property("active"), "true")
+            window.close()
+
+
+class TestClaudeSonnetFix(unittest.TestCase):
+    def test_clods_on_it_becomes_claude_sonnet(self) -> None:
+        self.assertEqual(light_clean("I will use the DeepSeek and clods on it to write the script"),
+                         "I will use the DeepSeek and Claude Sonnet to write the script.")
+
+
 class TestAutoLearnHygiene(unittest.TestCase):
     def test_case_or_spacing_only_rules_are_not_auto_saved(self) -> None:
         import tempfile

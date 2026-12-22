@@ -321,6 +321,52 @@ def format_spoken_lists(text: str) -> str:
     return listing + ("\n\n" + rest if rest else "")
 
 
+_NUMBER_WORD = (
+    r"(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|"
+    r"seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion)"
+)
+_SCALES = {"hundred": 100, "thousand": 1_000, "million": 1_000_000, "billion": 1_000_000_000}
+_CURRENCY_SYMBOL = {"dollar": "$", "dollars": "$", "buck": "$", "bucks": "$", "euro": "\u20ac", "euros": "\u20ac",
+                    "yen": "\u00a5", "rupee": "\u20b9", "rupees": "\u20b9"}
+# "pounds" is deliberately absent: "five pounds of rice" is a weight, and a wrong "\u00a35" is worse than words.
+_MONEY = re.compile(
+    rf"\b(?:a\s+)?(?P<num>\d[\d,]*(?:\.\d+)?|{_NUMBER_WORD}(?:[ -](?:and\s+)?{_NUMBER_WORD})*)\s+"
+    r"(?P<cur>dollars?|bucks?|euros?|yen|rupees?)\b",
+    re.IGNORECASE,
+)
+
+
+def _words_to_int(words: str) -> int | None:
+    total = current = 0
+    for w in re.split(r"[ -]+", words.lower()):
+        if w == "and":
+            continue
+        if w in _ONES:
+            current += _ONES[w]
+        elif w in _TENS:
+            current += _TENS[w]
+        elif w == "hundred":
+            current = max(current, 1) * 100
+        elif w in _SCALES:
+            total += max(current, 1) * _SCALES[w]
+            current = 0
+        else:
+            return None
+    return total + current
+
+
+def _money(match: re.Match) -> str:
+    raw, cur = match.group("num"), match.group("cur").lower()
+    if raw[0].isdigit():
+        number = raw
+    else:
+        value = _words_to_int(raw)
+        if value is None:
+            return match.group(0)
+        number = _indian_grouping(value) if cur.startswith("rupee") else f"{value:,}"
+    return f"{_CURRENCY_SYMBOL[cur]}{number}"
+
+
 def format_spoken_numbers(text: str) -> str:
     """Spoken dates, lakh/crore amounts and percents -> digits ("twenty third of december" ->
     "23rd of December", "four lakh fifty thousand rupees" -> "₹4,50,000", "fifty percent" -> "50%").
@@ -331,6 +377,7 @@ def format_spoken_numbers(text: str) -> str:
     text = _DATE_WORDS.sub(_date_from_words, text)
     text = _DATE_DIGITS.sub(lambda m: f"{m.group(1)} of {m.group(2).capitalize()}", text)
     text = _AMOUNT.sub(_amount, text)
+    text = _MONEY.sub(_money, text)
     text = _PERCENT.sub(lambda m: f"{_parse_num(m.group(1))}%", text)
     return _LABEL_NUMBER.sub(lambda m: f"{m.group(1)} {_parse_num(m.group(2))}", text)
 

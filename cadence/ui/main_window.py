@@ -349,7 +349,7 @@ class MainWindow(QMainWindow):
             self.db.set_setting("theme", mode.value)
             app = QApplication.instance()
             if app:
-                app.setStyleSheet(build_stylesheet(mode))
+                app.setStyleSheet(build_stylesheet(mode, self.db.get_setting("ui_design", "refined")))
                 apply_tooltip_palette(mode)
                 self._style_meeting_viewers(mode)
             clear_icon_cache()
@@ -1369,6 +1369,7 @@ class MainWindow(QMainWindow):
         self._dict_list.setSpacing(0)
         scroll.setWidget(viewport)
         layout.addWidget(scroll, 1)
+        self._set_dict_add_mode("single")  # highlight the active mode button from the start
         self.refresh_dictionary()
         return page
 
@@ -1428,9 +1429,10 @@ class MainWindow(QMainWindow):
             self.show_toast(f"Imported {len(words)} word(s) to dictionary")
 
     def _pin_dictionary_word(self, word_id: int) -> None:
-        self.db.promote_dictionary_word(word_id)
+        pinned = self.db.toggle_pin_dictionary_word(word_id)
         self.refresh_dictionary()
-        self.show_toast("Pinned as a custom word")
+        self._on_dictionary_changed()
+        self.show_toast("Pinned to the top" if pinned else "Unpinned")
 
     def _edit_dictionary_word(self, word_id: int, new_word: str) -> str | None:
         """Save an inline dictionary edit: DB + notes mirror, UI refresh, hints via _on_dictionary_changed."""
@@ -2184,6 +2186,20 @@ class SettingsDialog(QDialog):
             button.style().unpolish(button)
             button.style().polish(button)
 
+    def _sync_design_buttons(self) -> None:
+        current = self.db.get_setting("ui_design", "refined")
+        for value, btn in getattr(self, "_design_buttons", {}).items():
+            btn.setProperty("active", "true" if value == current else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def _on_design_clicked(self, design: str) -> None:
+        """Switch between the Refined and the Classic look right away; the choice is remembered."""
+        self.db.set_setting("ui_design", "classic" if design == "classic" else "refined")
+        self._sync_design_buttons()
+        self.theme_changed.emit(THEME.mode)  # re-applies the stylesheet with the new design
+        self.show_toast("Design: Classic" if design == "classic" else "Design: Refined")
+
     def _on_theme_clicked(self, mode: ThemeMode) -> None:
         self.theme_changed.emit(mode)
         self.show_toast("Theme: Warm Espresso" if mode == ThemeMode.WARM_ESPRESSO else "Theme: Warm Cream")
@@ -2243,6 +2259,23 @@ class SettingsDialog(QDialog):
         theme_row.addStretch()
         cl.addLayout(theme_row)
         self._sync_theme_buttons(THEME.mode)
+
+        design_lbl = QLabel("Design")
+        design_lbl.setObjectName("SectionLabel")
+        cl.addWidget(design_lbl)
+        design_row = QHBoxLayout()
+        design_row.setSpacing(10)
+        self._design_buttons: dict[str, QPushButton] = {}
+        for label, value in (("Refined", "refined"), ("Classic", "classic")):
+            btn = QPushButton(label)
+            btn.setObjectName("ThemeBtn")
+            btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            btn.clicked.connect(lambda _=False, v=value: self._on_design_clicked(v))
+            design_row.addWidget(btn)
+            self._design_buttons[value] = btn
+        design_row.addStretch()
+        cl.addLayout(design_row)
+        self._sync_design_buttons()
 
         pill_lbl = QLabel("Floating pill")
         pill_lbl.setObjectName("SectionLabel")

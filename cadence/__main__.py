@@ -280,7 +280,7 @@ def main() -> int:
         theme_str = "warm_cream"
     theme_mode = ThemeMode(theme_str)
     set_theme_mode(theme_mode)
-    app.setStyleSheet(build_stylesheet(theme_mode))
+    app.setStyleSheet(build_stylesheet(theme_mode, settings.get("ui_design", "refined")))
     apply_tooltip_palette(theme_mode)
 
     bridge = UiBridge()

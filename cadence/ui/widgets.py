@@ -987,6 +987,15 @@ class DictionaryImportDialog(QDialog):
 # ----------------------------------------------------------------------
 
 
+def _looks_like_error(text: str) -> bool:
+    """A word that is an error, not a term to keep: a mishearing rule written as "heard -> wrong"
+    with no change, or an empty/one-letter entry. A user's own real words are never blocked."""
+    if "->" in text:
+        heard, _, written = text.partition("->")
+        return not heard.strip() or not written.strip() or heard.strip().lower() == written.strip().lower()
+    return len(text.strip()) < 2
+
+
 class _DictIconButton(QPushButton):
     """28 px dictionary row action (Edit / Pin / Delete) drawing a crisp 15 px, 1.6 px-stroke icon."""
 
@@ -1158,6 +1167,11 @@ class DictionaryRow(QFrame):
         self._tag.setObjectName("DictTag")
         self._tag.setProperty("category", "auto" if is_auto else "custom")
         layout.addWidget(self._tag)
+        if getattr(word, "pinned", False):
+            pin_tag = QLabel("Pinned")
+            pin_tag.setObjectName("DictTag")
+            pin_tag.setProperty("category", "auto")
+            layout.addWidget(pin_tag)
 
         if is_auto:
             sparkle = QLabel("✦")
@@ -1172,22 +1186,17 @@ class DictionaryRow(QFrame):
         self._edit_btn.setVisible(False)
         layout.addWidget(self._edit_btn)
 
-        self._pin_btn = QPushButton()
-        self._pin_btn.setFixedSize(28, 28)
-        self._pin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        pinned = bool(getattr(word, "pinned", False))
+        # A pin icon in the same style as Edit and Delete. A word that is an error can't be pinned.
+        is_error = _looks_like_error(word.word)
+        self._pin_btn = _DictIconButton(IconName.PIN, "Unpin" if pinned else "Pin to top", "pin")
         self._pin_btn.setVisible(False)
-        self._pin_btn.setObjectName("DictActionBtn")
-        self._pin_btn.setProperty("kind", "pin")
-        self._pin_btn.setToolTip("Keep as a custom word" if is_auto else "Already a custom word")
-        pin_lbl = QLabel("📌")
-        pin_lbl.setStyleSheet("font-size: 12px;")
-        pin_lbl.setParent(self._pin_btn)
-        pin_lbl.move(8, 6)
-        if is_auto:
-            self._pin_btn.clicked.connect(lambda: on_pin(word.id))
-        else:
+        if is_error and not pinned:
             self._pin_btn.setEnabled(False)
+            self._pin_btn.setToolTip("This looks like an error, so it can't be pinned")
+        self._pin_btn.clicked.connect(lambda: on_pin(word.id))
         layout.addWidget(self._pin_btn)
+        self._pinned = pinned
 
         self._del_btn = _DictIconButton(IconName.TRASH, "Delete word", "delete")
         self._del_btn.setVisible(False)

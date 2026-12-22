@@ -45,10 +45,27 @@ def starter_terms() -> list[str]:
     return [t for group in _starter_data().get("terms", {}).values() for t in group]
 
 
+def rank_terms_by_recent_use(terms: list[str], recent_text: str) -> list[str]:
+    """Terms the user actually said lately first (most used first), then the rest in the given order.
+
+    The speech model only takes ~35 terms as a hint, but the built-in dictionary now spans finance,
+    medicine, filming, coding... so the hint follows what THIS user talks about, not a fixed list.
+    """
+    text = recent_text.lower()
+    if not text.strip():
+        return list(terms)
+    counts = {t: text.count(t.lower()) for t in terms if len(t) >= 3}
+    used = sorted((t for t, c in counts.items() if c), key=lambda t: -counts[t])
+    seen = set(used)
+    return used + [t for t in terms if t not in seen]
+
+
 def starter_priority_terms() -> list[str]:
     """The most valuable built-in terms, put into the Whisper hint first (brand + tech + Hinglish)."""
     terms = _starter_data().get("terms", {})
-    order = ("ai_and_coding", "design_and_video", "business_finance_india", "hinglish_and_phrases")
+    order = ("ai_and_coding", "design_and_video", "business_finance_india", "hinglish_and_phrases",
+             "finance_and_accounting", "sales_and_marketing", "medicine_and_biology", "law_and_compliance",
+             "science_and_engineering", "filming_and_editing", "ai_models_and_news", "indian_names_and_places")
     return [t for key in order for t in terms.get(key, [])]
 
 
@@ -64,6 +81,9 @@ def load_starter_dictionary() -> dict:
 
 # Shown only when a brand-new database has zero dictionary rows. Never personal names.
 GENERIC_STARTER_WORDS = ("Cadence", "GitHub", "Figma", "WhatsApp", "Google Meet", "YouTube")
+# First install: the starter words are plain entries, and only "Cadence" is pinned to the top.
+# Anyone can pin or unpin any word afterwards; no limit.
+STARTER_PINNED = ("Cadence",)
 
 
 @dataclass
@@ -96,6 +116,7 @@ class DictionaryWord:
     category: str  # manual | auto
     usage_count: int
     created_at: float
+    pinned: bool = False  # pinned words sort first and are sent to the speech model first
 
 
 @dataclass
@@ -201,6 +222,9 @@ class Database:
                     ON meetings(started_at DESC);
                 """
             )
+            # Pin support for dictionary words (older databases get the column once).
+            if "pinned" not in {r[1] for r in conn.execute("PRAGMA table_info(dictionary)")}:
+                conn.execute("ALTER TABLE dictionary ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
             # Initialize lifetime_stats row if not exists
             conn.execute(
                 "INSERT OR IGNORE INTO lifetime_stats (id, total_words, avg_wpm, day_streak, last_dictation_date) VALUES (1, 0, 0.0, 0, '')"
@@ -246,8 +270,8 @@ class Database:
                 now = time.time()
                 for word in GENERIC_STARTER_WORDS:
                     conn.execute(
-                        "INSERT OR IGNORE INTO dictionary (word, category, created_at) VALUES (?, 'manual', ?)",
-                        (word, now),
+                        "INSERT OR IGNORE INTO dictionary (word, category, created_at, pinned) VALUES (?, 'manual', ?, ?)",
+                        (word, now, int(word in STARTER_PINNED)),
                     )
 
     # ------------------------------------------------------------------
@@ -623,7 +647,7 @@ class Database:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM dictionary" + where
-                + " ORDER BY category DESC, usage_count DESC, word ASC",
+                + " ORDER BY pinned DESC, category DESC, usage_count DESC, word ASC",
                 tuple(params),
             ).fetchall()
             return [
@@ -633,9 +657,18 @@ class Database:
                     category=str(r["category"]),
                     usage_count=int(r["usage_count"]),
                     created_at=float(r["created_at"]),
+                    pinned=bool(r["pinned"]),
                 )
                 for r in rows
             ]
+
+    def recent_clean_text(self, limit: int = 150) -> str:
+        """The user's last dictations as one string (used to rank speech-hint terms)."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT clean_text FROM transcriptions WHERE clean_text != '' ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return "\n".join(str(r["clean_text"]) for r in rows)
 
     def get_dictionary_words_list(self) -> list[str]:
         return [item.word for item in self.list_dictionary()]
@@ -707,6 +740,20 @@ class Database:
     def promote_dictionary_word(self, word_id: int) -> None:
         with self._lock, self._connect() as conn:
             conn.execute("UPDATE dictionary SET category = 'manual' WHERE id = ?", (word_id,))
+
+    def toggle_pin_dictionary_word(self, word_id: int) -> bool:
+        """Pin / unpin a word. Pinned words sort to the top and are sent to the speech model first.
+        Pinning also keeps an auto-learned word for good. Returns the new pinned state."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT pinned FROM dictionary WHERE id = ?", (word_id,)).fetchone()
+            if row is None:
+                return False
+            now_pinned = not bool(row["pinned"])
+            conn.execute(
+                "UPDATE dictionary SET pinned = ?, category = CASE WHEN ? THEN 'manual' ELSE category END WHERE id = ?",
+                (int(now_pinned), int(now_pinned), word_id),
+            )
+        return now_pinned
 
     # ------------------------------------------------------------------
     # Meetings (100% local: rows here, WAV chunks under meetings/<id>/)

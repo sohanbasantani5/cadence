@@ -58,8 +58,137 @@ def apply_tooltip_palette(theme_mode: ThemeMode) -> None:
     QToolTip.setPalette(palette)
 
 
-def build_stylesheet(theme_mode: ThemeMode = ThemeMode.WARM_CREAM) -> str:
-    """Build QSS for the specified theme mode."""
+BRAND_INDIGO = "#6366F1"  # the Cadence brand colour (pill waveform, logo, active states)
+
+
+def refined_layer(theme_mode: ThemeMode) -> str:
+    """The "Refined" look: brand-indigo accents, a softer sidebar, pill-shaped navigation, roomier cards
+    and clearer dictionary rows. Appended AFTER the base stylesheet, so Qt's later-rule-wins ordering
+    applies it; leaving it out gives back the Classic look exactly (Settings -> Appearance -> Design)."""
+    dark = theme_mode == ThemeMode.WARM_ESPRESSO
+    t = THEME.espresso if dark else THEME.warm_cream
+    indigo = BRAND_INDIGO
+    indigo_soft = "rgba(99, 102, 241, 0.16)" if dark else "rgba(99, 102, 241, 0.10)"
+    indigo_text = "#A5A7FF" if dark else "#4F46E5"
+    return f"""
+    /* ---- Refined design layer ---- */
+    QWidget#SidebarRail {{
+        background-color: {t.rail};
+        border-right: 1px solid {t.border};
+    }}
+
+    QPushButton#NavButton {{
+        border-radius: 12px;
+        padding: 11px 14px;
+        font-size: 13.5px;
+    }}
+
+    QPushButton#NavButton:hover {{
+        background-color: {indigo_soft};
+        color: {t.text_primary};
+    }}
+
+    QPushButton#NavButton[active="true"] {{
+        background-color: {indigo_soft};
+        border: 1px solid transparent;
+        color: {indigo_text};
+        font-weight: 600;
+    }}
+
+    QPushButton#NavButton[active="true"] QLabel#NavLabel {{
+        color: {indigo_text};
+    }}
+
+    QPushButton#PrimaryButton {{
+        background-color: {indigo};
+        color: #FFFFFF;
+        border-radius: 11px;
+    }}
+
+    QPushButton#PrimaryButton:hover {{
+        background-color: #5558E6;
+    }}
+
+    QPushButton#PrimaryButton:pressed {{
+        background-color: #4F46E5;
+    }}
+
+    QPushButton#SecondaryButton {{
+        border-radius: 11px;
+    }}
+
+    QFrame#FeedCard, QFrame#Card, QFrame#StatCard, QFrame#EngineCard {{
+        border-radius: 14px;
+    }}
+
+    QFrame#FeedRow:hover {{
+        background-color: {indigo_soft};
+    }}
+
+    QFrame#RowCard, QFrame#DictionaryRow {{
+        border-radius: 0px;
+        border-bottom: 1px solid {t.border};
+    }}
+
+    QFrame#RowCard:hover, QFrame#DictionaryRow:hover {{
+        background-color: {indigo_soft};
+    }}
+
+    QPushButton#ThemeBtn {{
+        border-radius: 9px;
+        padding: 8px 16px;
+    }}
+
+    QPushButton#ThemeBtn[active="true"] {{
+        background-color: {indigo};
+        color: #FFFFFF;
+        border: 1px solid {indigo};
+        font-weight: 600;
+    }}
+
+    QLabel#DictTag[category="auto"] {{
+        color: {indigo_text};
+        background-color: {indigo_soft};
+        border-radius: 8px;
+        padding: 3px 10px;
+    }}
+
+    QLabel#DictTag[category="custom"] {{
+        border-radius: 8px;
+        padding: 3px 10px;
+    }}
+
+    QLabel#DictSparkle {{
+        color: {indigo_text};
+    }}
+
+    QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{
+        border: 1px solid {indigo};
+    }}
+
+    QLineEdit#HomeSearch:focus, QLineEdit#DictionarySearch:focus, QLineEdit#DictionaryAddInput:focus,
+    QLineEdit#DictEditInput:focus {{
+        border: 1px solid {indigo};
+    }}
+
+    QDialog#DictEditDialog {{
+        border-radius: 16px;
+    }}
+
+    QPushButton#DictActionBtn:hover {{
+        border: 1px solid {indigo};
+        color: {indigo_text};
+    }}
+    """
+
+
+def build_stylesheet(theme_mode: ThemeMode = ThemeMode.WARM_CREAM, design: str = "classic") -> str:
+    """Build QSS for the specified theme mode. ``design`` is "classic" (the original look) or "refined"."""
+    sheet = _base_stylesheet(theme_mode)
+    return sheet + refined_layer(theme_mode) if design == "refined" else sheet
+
+
+def _base_stylesheet(theme_mode: ThemeMode) -> str:
     if theme_mode == ThemeMode.WARM_ESPRESSO:
         base = THEME.espresso
     else:

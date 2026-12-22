@@ -13,7 +13,13 @@ import numpy as np
 from cadence.config import get_cadence_logger
 from cadence.core.audio import AudioRecorder, RecordingResult
 from cadence.core.cleaner import TranscriptCleaner
-from cadence.core.database import Database, TranscriptionEntry, starter_corrections, starter_priority_terms
+from cadence.core.database import (
+    Database,
+    TranscriptionEntry,
+    rank_terms_by_recent_use,
+    starter_corrections,
+    starter_priority_terms,
+)
 from cadence.core.hotkeys import GlobalHotkeyManager
 from cadence.core.injector import copy_to_clipboard, inspect_focused_window, paste_text_if_focused
 from cadence.core.models import downloaded_models
@@ -108,6 +114,8 @@ class CadenceController:
         # One worker transcribes ~20s slices while the user is still speaking.
         self._chunk_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="CadenceChunk")
         self._chunk_lock = threading.Lock()
+        self._ranked_terms: list[str] = []
+        self._ranked_terms_at = 0.0
         self._chunk_results: dict[int, str] = {}
         self._chunk_futures: list[Future] = []
         self._active_mode = "hold"
@@ -616,7 +624,11 @@ class CadenceController:
     def _asr_prompt(self) -> str:
         """Hinglish + dictionary hint for cloud Whisper (ignored by local Parakeet)."""
         english_only = self.db.get_setting("asr_language", "auto") == "en"
-        return build_whisper_prompt(self.db.get_dictionary_words_list(), starter_priority_terms(), english_only)
+        now = time.monotonic()
+        if now - self._ranked_terms_at > 120 or not self._ranked_terms:  # re-rank every 2 minutes at most
+            self._ranked_terms = rank_terms_by_recent_use(starter_priority_terms(), self.db.recent_clean_text())
+            self._ranked_terms_at = now
+        return build_whisper_prompt(self.db.get_dictionary_words_list(), self._ranked_terms, english_only)
 
     # ------------------------------------------------------------------
     # Live Preview pill
