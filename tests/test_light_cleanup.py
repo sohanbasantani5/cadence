@@ -639,6 +639,27 @@ class TestDesignSwitch(unittest.TestCase):
             window.close()
 
 
+class TestNavHoldStaysNeutral(unittest.TestCase):
+    """Real bug: holding a sidebar button turned it purple. Only the SELECTED page may be indigo."""
+
+    def test_hover_and_pressed_rules_have_no_indigo_but_selected_does(self) -> None:
+        import re
+
+        from cadence.config import ThemeMode
+        from cadence.ui.theme import refined_layer
+
+        for mode in (ThemeMode.WARM_CREAM, ThemeMode.WARM_ESPRESSO):
+            layer = refined_layer(mode)
+            for selector in ("QPushButton#NavButton:hover", "QPushButton#NavButton:pressed",
+                             "QFrame#FeedRow:hover", "QFrame#RowCard:hover, QFrame#DictionaryRow:hover"):
+                block = re.search(re.escape(selector) + r" \{(.*?)\}", layer, re.S)
+                self.assertIsNotNone(block, selector)
+                self.assertNotIn("99, 102, 241", block.group(1), selector)  # the indigo tint
+                self.assertNotIn("6366F1", block.group(1).upper(), selector)
+            selected = re.search(r'QPushButton#NavButton\[active="true"\] \{(.*?)\}', layer, re.S).group(1)
+            self.assertIn("99, 102, 241", selected)  # the selected page keeps the brand colour
+
+
 class TestClaudeSonnetFix(unittest.TestCase):
     def test_clods_on_it_becomes_claude_sonnet(self) -> None:
         self.assertEqual(light_clean("I will use the DeepSeek and clods on it to write the script"),

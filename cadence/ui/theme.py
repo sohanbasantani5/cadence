@@ -83,8 +83,18 @@ def refined_layer(theme_mode: ThemeMode) -> str:
         font-size: 13.5px;
     }}
 
+    /* Hover and press stay neutral (warm grey); the brand indigo marks only the SELECTED page. */
     QPushButton#NavButton:hover {{
-        background-color: {indigo_soft};
+        background-color: {t.surface_hover};
+        color: {t.text_primary};
+    }}
+
+    QPushButton#NavButton:pressed {{
+        background-color: {t.surface_active};
+        color: {t.text_primary};
+    }}
+
+    QPushButton#NavButton:hover QLabel#NavLabel, QPushButton#NavButton:pressed QLabel#NavLabel {{
         color: {t.text_primary};
     }}
 
@@ -122,7 +132,7 @@ def refined_layer(theme_mode: ThemeMode) -> str:
     }}
 
     QFrame#FeedRow:hover {{
-        background-color: {indigo_soft};
+        background-color: {t.surface_hover};
     }}
 
     QFrame#RowCard, QFrame#DictionaryRow {{
@@ -131,7 +141,7 @@ def refined_layer(theme_mode: ThemeMode) -> str:
     }}
 
     QFrame#RowCard:hover, QFrame#DictionaryRow:hover {{
-        background-color: {indigo_soft};
+        background-color: {t.surface_hover};
     }}
 
     QPushButton#ThemeBtn {{
