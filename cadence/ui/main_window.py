@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import Qt, QThread, QObject, QTimer, Signal, Slot, QSize
+from PySide6.QtCore import Qt, QEvent, QThread, QObject, QTimer, Signal, Slot, QSize
 from PySide6.QtGui import QColor, QFont, QCursor, QIcon
 from PySide6.QtWidgets import (
     QApplication,
@@ -312,6 +312,11 @@ class MainWindow(QMainWindow):
         self._position_toast()
         self._apply_dynamic_margins()
 
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange and not self.isMinimized():
+            QTimer.singleShot(0, self._apply_dynamic_margins)  # one relayout after restore
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._apply_dynamic_margins()
@@ -329,6 +334,10 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(side, 28, side, 28)
 
     def _apply_dynamic_margins(self) -> None:
+        # Minimizing makes Windows send a tiny resize; relaying every page out at that width (and again on
+        # restore) is the visible "everything shifts" effect. Leave the layout alone while minimized.
+        if self.isMinimized() or self.width() < 400:
+            return
         for page, layout, max_content_width in getattr(self, "_dynamic_pages", []):
             side = _dynamic_side_margin(page.width(), max_content_width)
             margins = layout.contentsMargins()
@@ -799,10 +808,9 @@ class MainWindow(QMainWindow):
         import logging
 
         log = logging.getLogger("cadence.ui.main_window")
-        while self._feed_layout.count() > 0:
-            item = self._feed_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+        # setParent(None) first: a widget that is only deleteLater()-ed stays visible and paints over the
+        # new rows until the event loop runs (the garbled, overlapping Home list after Skip / Recover).
+        self._clear_layout(self._feed_layout)
 
         query = self._search_input.text() if hasattr(self, "_search_input") else ""
         entries = self.db.list_transcriptions(search=query)
