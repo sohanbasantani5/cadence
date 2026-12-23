@@ -657,7 +657,11 @@ class TestNavHoldStaysNeutral(unittest.TestCase):
                 self.assertNotIn("99, 102, 241", block.group(1), selector)  # the indigo tint
                 self.assertNotIn("6366F1", block.group(1).upper(), selector)
             selected = re.search(r'QPushButton#NavButton\[active="true"\] \{(.*?)\}', layer, re.S).group(1)
-            self.assertIn("99, 102, 241", selected)  # the selected page keeps the brand colour
+            self.assertNotIn("99, 102, 241", selected)  # the selected page is black/grey too, no indigo
+            self.assertNotIn("indigo_text", selected)
+            label = re.search(r'QPushButton#NavButton\[active="true"\] QLabel#NavLabel \{(.*?)\}', layer, re.S).group(1)
+            self.assertNotIn("A5A7FF", label.upper())
+            self.assertNotIn("4F46E5", label.upper())
 
 
 class TestClaudeSonnetFix(unittest.TestCase):

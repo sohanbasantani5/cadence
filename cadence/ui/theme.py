@@ -83,7 +83,8 @@ def refined_layer(theme_mode: ThemeMode) -> str:
         font-size: 13.5px;
     }}
 
-    /* Hover and press stay neutral (warm grey); the brand indigo marks only the SELECTED page. */
+    /* Sidebar stays black/grey in every state. The selected page is shown by a neutral background
+       and bold text only (no indigo), as requested. */
     QPushButton#NavButton:hover {{
         background-color: {t.surface_hover};
         color: {t.text_primary};
@@ -99,14 +100,15 @@ def refined_layer(theme_mode: ThemeMode) -> str:
     }}
 
     QPushButton#NavButton[active="true"] {{
-        background-color: {indigo_soft};
-        border: 1px solid transparent;
-        color: {indigo_text};
+        background-color: {t.surface_active};
+        border: 1px solid {t.border};
+        color: {t.text_primary};
         font-weight: 600;
     }}
 
     QPushButton#NavButton[active="true"] QLabel#NavLabel {{
-        color: {indigo_text};
+        color: {t.text_primary};
+        font-weight: 600;
     }}
 
     QPushButton#PrimaryButton {{

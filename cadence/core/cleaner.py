@@ -525,12 +525,23 @@ class TranscriptCleaner:
     """Calls OpenAI-compatible endpoints in priority order, falling back on any failure."""
 
     def __init__(self) -> None:
-        # Persistent HTTP client to eliminate repeated TLS handshake latency
-        self._client = httpx.Client(http2=False, timeout=12.0)
+        # Persistent HTTP client (no repeated TLS handshakes), created on first use: building it loads the
+        # SSL certificate store, about 3 s at start-up, and nothing needs it before the first dictation.
+        self._http: httpx.Client | None = None
         # Groq /models is queried once per session, then cached.
         self._groq_models_checked = False
         self._fast_groq_model: str | None = None
         self._groq_available: set[str] = set()
+
+    @property
+    def _client(self) -> httpx.Client:
+        if self._http is None:
+            self._http = httpx.Client(http2=False, timeout=12.0)
+        return self._http
+
+    @_client.setter
+    def _client(self, client: httpx.Client) -> None:
+        self._http = client
 
     def _groq_model(self, configured: str) -> str:
         """Keep the user's Groq model unless it is a slow reasoning model or not on the key."""
@@ -770,6 +781,7 @@ class TranscriptCleaner:
     def close(self) -> None:
         """Close the persistent HTTP client (called on app shutdown)."""
         try:
-            self._client.close()
+            if self._http is not None:
+                self._http.close()
         except Exception:
             pass

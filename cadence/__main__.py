@@ -407,7 +407,8 @@ def main() -> int:
 
     # --- First-run onboarding ----------------------------------------------
     def finish_onboarding() -> None:
-        window.update_theme(theme_mode)
+        # The stylesheet, icons and viewers were already themed above and in MainWindow(); applying the
+        # whole theme again here cost about 3 s of start-up for no visible change.
         window.refresh_history()
         if settings.get("welcome_banner_dismissed", "false").lower() != "true":
             window.show_welcome_banner()
