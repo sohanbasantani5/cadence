@@ -664,6 +664,33 @@ class TestNavHoldStaysNeutral(unittest.TestCase):
             self.assertNotIn("4F46E5", label.upper())
 
 
+class TestSorryRestarts(unittest.TestCase):
+    """A restart keeps only its second try when the second try repeats the opening words. Apologies and
+    a different second try keep both. Locks in the behaviour the user checked by hand."""
+
+    def test_repeated_opening_keeps_only_the_second_try(self) -> None:
+        self.assertEqual(light_clean("I want to read a book with my phone sorry I want to read a book inside my phone"),
+                         "I want to read a book inside my phone.")
+        self.assertEqual(light_clean("I want to read a book with my phone, sorry, I want to read a book inside my phone"),
+                         "I want to read a book inside my phone.")
+
+    def test_lakh_restart_with_spoken_figure(self) -> None:
+        self.assertEqual(light_clean("the budget is four lakh 20 sorry the budget is four lakh fifty thousand"),
+                         "The budget is 4,50,000.")
+
+    def test_apology_is_untouched(self) -> None:
+        self.assertEqual(light_clean("I am sorry for being late"), "I am sorry for being late.")
+
+    def test_different_figures_keep_both(self) -> None:
+        # User decision: "4,00,000 sorry 4,50,000" keeps both budgets, even though the sentences repeat.
+        self.assertEqual(light_clean("the budget is 4,00,000 sorry the budget is 4,50,000"),
+                         "The budget is 4,00,000 sorry the budget is 4,50,000.")
+
+    def test_different_second_try_keeps_both(self) -> None:
+        self.assertEqual(light_clean("I want to build an app like Wispr Flow sorry actually I want to dictate a memo"),
+                         "I want to build an app like Wispr Flow sorry actually I want to dictate a memo.")
+
+
 class TestClaudeSonnetFix(unittest.TestCase):
     def test_clods_on_it_becomes_claude_sonnet(self) -> None:
         self.assertEqual(light_clean("I will use the DeepSeek and clods on it to write the script"),

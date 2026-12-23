@@ -100,6 +100,12 @@ def _resolve_corrections(tokens: list[str]) -> list[str]:
         if i == 0 or i + length >= len(tokens) or not _plausible_correction(tokens, i, trigger, length):
             i += length
             continue
+        # "4,00,000 sorry 4,50,000": both figures are the user's own words; keep both (user decision).
+        figure_after = next((t for t in tokens[i + length:i + length + 8] if any(c.isdigit() for c in t)), "")
+        if (trigger == "sorry" and any(c.isdigit() for c in tokens[i - 1])
+                and figure_after and figure_after != tokens[i - 1]):
+            i += length
+            continue
         del tokens[i - 1:i + length]
         _collapse_stutters(tokens, i - 2)
         words = [_core(t) for t in tokens]
@@ -131,6 +137,22 @@ _RESTART_GLUE = frozenset({"sorry", "no", "wait", "mean", "i", "um", "uh", "oh",
 _RESTART_BLOCKERS = frozenset({"and", "but", "or", "then", "so", "because", "also", "while", "when"})
 
 
+def _different_figures(tokens: list[str], i: int, j: int, n: int) -> bool:
+    """True when the two tries end in different digit figures (e.g. 4,00,000 vs 4,50,000). The user
+    wants both kept in that case, so the restart rule must not drop the first one."""
+    first = [t for t in tokens[i:i + 2 * n] if any(c.isdigit() for c in t)]
+    second = [t for t in tokens[j:j + 2 * n] if any(c.isdigit() for c in t)]
+    return bool(first) and bool(second) and first[0] != second[0]
+
+
+def _different_figures(tokens: list[str], i: int, j: int, n: int) -> bool:
+    """True when the two tries end in different digit figures (e.g. 4,00,000 vs 4,50,000). The user
+    wants both kept in that case, so the restart rule must not drop the first one."""
+    first = [t for t in tokens[i:i + 2 * n] if any(c.isdigit() for c in t)]
+    second = [t for t in tokens[j:j + 2 * n] if any(c.isdigit() for c in t)]
+    return bool(first) and bool(second) and first[0] != second[0]
+
+
 def _collapse_restarts(tokens: list[str]) -> None:
     """A restart keeps only its second try: "the budget is four lakh 20 sorry the budget is four lakh
     fifty thousand" -> "the budget is four lakh fifty thousand".
@@ -160,7 +182,7 @@ def _collapse_restarts(tokens: list[str]) -> None:
                         break
                     if sum(w not in _RESTART_GLUE for w in between) > 4:
                         break
-                    if words[j:j + n] == head:
+                    if words[j:j + n] == head and not _different_figures(tokens, i, j, n):
                         del tokens[i:j]  # drop the abandoned try and the glue
                         del words[i:j]
                         del ends[i:j]
