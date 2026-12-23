@@ -664,6 +664,24 @@ class TestNavHoldStaysNeutral(unittest.TestCase):
             self.assertNotIn("4F46E5", label.upper())
 
 
+class TestSmallWordGuard(unittest.TestCase):
+    """The Light LLM pass may fix punctuation, capitals and names; dropping or adding "the" / "I" means it
+    rewrote the user's words (real bug: "Budget is...", "I Fifth.")."""
+
+    def test_dropped_or_added_small_words_are_flagged(self) -> None:
+        from cadence.core.cleaner import small_words_changed
+
+        base = "The budget is 4,50,000. Fifth, I want to build an app."
+        self.assertTrue(small_words_changed("Budget is 4,50,000. Fifth, I want to build an app.", base))  # dropped "The"
+        self.assertTrue(small_words_changed("The budget is 4,50,000. I Fifth. I want to build an app.", base))  # added "I"
+
+    def test_punctuation_capitals_and_a_to_an_are_not_flagged(self) -> None:
+        from cadence.core.cleaner import small_words_changed
+
+        base = "the budget is 4,50,000 fifth i want a apple"
+        self.assertFalse(small_words_changed("The budget is 4,50,000. Fifth, I want an apple.", base))
+
+
 class TestSorryRestarts(unittest.TestCase):
     """A restart keeps only its second try when the second try repeats the opening words. Apologies and
     a different second try keep both. Locks in the behaviour the user checked by hand."""

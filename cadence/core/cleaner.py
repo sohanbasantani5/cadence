@@ -208,6 +208,24 @@ def merge_safe_edits(output: str, baseline: str, allowed_terms: list[str] | tupl
     return output
 
 
+def small_words_changed(output: str, baseline: str) -> bool:
+    """Did the LLM drop or add only small words ("the", "I", "is") compared with the transcript?
+
+    The content-word guard cannot see those edits ("The budget" -> "Budget", "I Fifth."), and undoing
+    them word by word leaves broken seams. The Light pass is for punctuation and capitals only, so any
+    such change means the model rewrote the user's words.
+    """
+    words = lambda t: [w.lower() for w in _WORD_RE.findall(t.translate(_SMART_PUNCT))]
+    a, b = words(baseline), words(output)
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        changed = a[i1:i2] + b[j1:j2]
+        if changed and all(w in _STOP_WORDS and w not in ("a", "an") for w in changed):  # "a" -> "an" is a fix
+            return True
+    return False
+
+
 _LIST_LINE = re.compile(r"^(\d{1,2})\. (.+)$")
 
 
@@ -740,6 +758,14 @@ class TranscriptCleaner:
 
             if level == "light":
                 result.cleaned_text = merge_safe_edits(result.cleaned_text, baseline, terms)
+                if small_words_changed(result.cleaned_text, baseline):
+                    _LOG.info("light LLM dropped or added small words; using deterministic Light")
+                    return CleanResult(
+                        cleaned_text=baseline,
+                        used_llm=False,
+                        provider="light",
+                        error="LLM changed small words; used Light cleanup.",
+                    )
                 result.cleaned_text = restore_list_layout(result.cleaned_text, baseline)
                 if not light_output_is_safe(result.cleaned_text, baseline, terms):
                     _LOG.info("light LLM output rejected by guard; using deterministic Light")
